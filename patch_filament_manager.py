@@ -70,7 +70,12 @@ def build_tray_view(tray, unit_id, printer, catalog, spools_by_rfid, spools_by_s
         if known.get("net") is not None:
             spool = dict(spool, netWeight=max(0, known["net"]))
         spools_by_soft = {(tray["tray_info_idx"], norm_hex(tray.get("tray_color"))): spool}
-    return _orig_build_tray_view(tray, unit_id, printer, catalog, spools_by_rfid, spools_by_soft, soft_match)
+    else:
+        spool = None
+    view = _orig_build_tray_view(tray, unit_id, printer, catalog, spools_by_rfid, spools_by_soft, soft_match)
+    if spool and (view.get("match") or {}).get("kind") == "soft":
+        view["match"]["kind"] = "spoolease"
+    return view
 
 
 def build_printers_view(printers, catalog, spools, device_names, selected, soft_match=True, now=None):
@@ -99,6 +104,17 @@ def parse_slice_gcode(*args, **kwargs):
 '''
 
 
+# The slot card only showed the printer's own estimate, which needs a Bambu RFID tag.
+PAGE_EDITS = (
+    ("  var m = s.match;\n",
+     "  var m = s.match;\n  var fromLib = rem==null && m && m.total>0 && m.net!=null;\n"
+     "  if(fromLib) rem = Math.max(0, Math.min(100, Math.round(100*m.net/m.total)));\n"),
+    ("(m.kind==='soft'?'Colour match: ':'In library: ')",
+     "(m.kind==='soft'?'Colour match: ':m.kind==='spoolease'?'SpoolEase: ':'In library: ')"),
+    ("rem+'%'+(s.remain_g!=null?", "rem+'%'+(!fromLib&&s.remain_g!=null?"),
+)
+
+
 def patch(text):
     text = text.replace("\r\n", "\n")
     if "_ORCA_TO_BAMBU" in text:
@@ -109,6 +125,10 @@ def patch(text):
     text, n = re.subn(r'(?m)^# name = "Bambu Filament Manager"$', '# name = "Bambu Filament Manager (AMS match)"', text)
     if n != 1:
         raise SystemExit("Unexpected plugin header; not patching it.")
+    for old, new in PAGE_EDITS:
+        if text.count(old) != 1:
+            raise SystemExit("The slot card is laid out differently; not patching it.")
+        text = text.replace(old, new)
     return text.replace(MARK, SHIM.replace("__IDS__", json.dumps(spoolease_sync.ORCA_TO_BAMBU)) + MARK)
 
 

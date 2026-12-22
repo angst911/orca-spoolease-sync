@@ -72,6 +72,13 @@ def build_tray_view(tray, unit_id, printer, catalog, spools_by_rfid, spools_by_s
         spools_by_soft = {(tray["tray_info_idx"], norm_hex(tray.get("tray_color"))): spool}
     else:
         spool = None
+        # The console knows the spool, but it is not linked: borrow a look-alike's
+        # entry as before, though never one that is linked to another spool.
+        if known and tray["tray_info_idx"] == known.get("filament_id"):
+            other = spools_by_soft.get((tray["tray_info_idx"], norm_hex(tray.get("tray_color"))))
+            if other and known.get("net") is not None and str(other.get("id")) not in printer.get("_linked", ()):
+                spool = dict(other, netWeight=max(0, known["net"]))
+            spools_by_soft = {(tray["tray_info_idx"], norm_hex(tray.get("tray_color"))): spool} if spool else {}
     view = _orig_build_tray_view(tray, unit_id, printer, catalog, spools_by_rfid, spools_by_soft, soft_match)
     if spool and (view.get("match") or {}).get("kind") == "soft":
         view["match"]["kind"] = "spoolease"
@@ -85,7 +92,7 @@ def build_printers_view(printers, catalog, spools, device_names, selected, soft_
     # The first of several look-alikes wins, so put those known to be elsewhere last.
     linked = set(note.get("linked") or [])
     spools.sort(key=lambda s: str(s.get("id")) in linked)
-    printers = {dev: dict(p, _slots=(note.get("printers") or {}).get(dev) or {}, _by_id=by_id)
+    printers = {dev: dict(p, _slots=(note.get("printers") or {}).get(dev) or {}, _by_id=by_id, _linked=linked)
                 for dev, p in printers.items()}
     return _orig_build_printers_view(printers, catalog, spools, device_names, selected, soft_match, now)
 

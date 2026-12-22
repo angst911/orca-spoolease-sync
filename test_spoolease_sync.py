@@ -86,7 +86,21 @@ class Sync(unittest.TestCase):
     def test_ambiguous_is_not_ticked(self):
         cloud = FakeCloud([{"id": 7, "filamentId": "GFSNL04", "color": "#000000", "netWeight": 1000, "totalNetWeight": 1000}])
         rows = session(dump(line("3") + "\n" + line("4")), cloud, {}).refresh()
-        self.assertFalse(any(r["tick"] for r in rows))
+        self.assertEqual([(r["action"], r["tick"], len(r["options"])) for r in rows], [("link", False, 2), ("create", False, 2)])
+    def test_choosing_between_look_alikes(self):
+        gray = dict(fid="GFA00", color="D1D3D5FF", brand="Bambu", core="250")
+        raw = dump(line("46", gross="568", **gray) + "\n" + line("47", gross="828", **gray))
+        old = {"id": 7, "filamentId": "OFoiVqVM", "color": "#D1D3D5", "netWeight": 350, "totalNetWeight": 1000}
+        cloud, store = FakeCloud([old]), {}
+        s = session(raw, cloud, store); rows = s.refresh()
+        self.assertEqual([(r["spool"], r["action"], r["cloud"]) for r in rows], [("46", "link", "7"), ("47", "create", "")])
+        s.apply([["46", "link", "7"], ["47", "create", ""]])
+        self.assertEqual((store["46"], [c["netWeight"] for c in cloud.s]), ("7", [318, 578]))
+        cloud, store = FakeCloud([old]), {}
+        s = session(raw, cloud, store); s.refresh(); s.apply([["47", "link", "7"], ["46", "link", "999"]])
+        self.assertEqual((store, cloud.calls), ({"47": "7"}, [("weight", 7, 578)]))
+        s = session(raw, FakeCloud([old]), {}); s.refresh()
+        with self.assertRaises(m.SyncError): s.apply([["46", "link", "7"], ["47", "link", "7"]])
     def test_bambu_and_sealed_defaults(self):
         rows = session(dump(line("3", brand="Bambu", fid="GFA00") + "\n" + line("5", gross="")), FakeCloud(), {}).refresh()
         self.assertEqual([(r["spool"], r["tick"]) for r in rows], [("3", False)])
@@ -140,7 +154,7 @@ class Background(unittest.TestCase):
         self.assertEqual([self.poll(n) for n in (287.0, 284.6, 283.0, 283.0, 283.0)], [290, 285, 285, 283, 283])
         self.assertEqual(len(self.cloud.s), 2); self.assertEqual(self.cloud.s[1]["netWeight"], 1)
         with open(os.path.join(m._storage, "slots.json")) as fh: d = json.load(fh)
-        self.assertEqual((d["printers"], d["linked"]), ({"P": {"0:0": {"library_id": "7", "net": 283}}}, ["7"]))
+        self.assertEqual((d["printers"], d["linked"]), ({"P": {"0:0": {"library_id": "7", "net": 283, "filament_id": "GFSNL04"}}}, ["7"]))
     def test_switched_off_only_syncs_when_asked(self):
         self.cfg["auto_update_weights"] = False; self.con.sl[0]["net"] = 200.0
         self.w.next_poll = self.w.next_sync = 0; self.w.do_tick(None); self.w.do_show(None)

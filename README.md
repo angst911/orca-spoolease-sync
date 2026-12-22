@@ -24,6 +24,8 @@ Unofficial; not affiliated with SpoolEase, Bambu Lab or OrcaSlicer.
 - SpoolEase wins: a weight edited by hand in the library is overwritten.
 - Each spool is tracked by its SpoolEase number and the id of its library entry. A filament ID names
   a product, not a spool, so it is only used to find and double-check matches.
+- When several opened spools look like the same library entry, the tab suggests the closest weights
+  and lets you pick the entry for each.
 
 ## Requirements
 

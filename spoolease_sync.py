@@ -6,7 +6,7 @@
 # name = "SpoolEase Sync"
 # description = "Copies opened spools and their remaining weight from a SpoolEase console into the Bambu cloud library shown by Bambu Filament Manager, and checks after slicing that the loaded spools hold enough filament."
 # author = "Local"
-# version = "0.2.0"
+# version = "0.2.1"
 # ///
 """SpoolEase -> Bambu Filament Manager.
 
@@ -49,7 +49,7 @@ try:
 except ImportError:  # offline tests
     orca = None
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULTS = {
     "console_url": "",
@@ -486,6 +486,16 @@ def make_plan(spools, cloud, links, slots=()):
         if s["id"] not in links:
             wanting.setdefault(key(s["filament_id"], s["color"]), []).append(s["id"])
 
+    # Look-alikes: suggest the pairing with the closest weights; the tab offers the rest.
+    suggested, used = {}, set()
+    pairs = [(abs((to_int(c.get("netWeight")) or 0) - (spools[sid]["net"] or 0)), int(sid), str(c["id"]))
+             for k, ids in wanting.items() if k[0] for sid in ids if spools[sid]["net"] is not None
+             for c in free.get(k, [])]
+    for _, sid, cid in sorted(pairs):
+        if str(sid) not in suggested and cid not in used:
+            suggested[str(sid)] = cid
+            used.add(cid)
+
     rows = []
     for s in sorted(todo, key=lambda x: int(x["id"])):
         bambu = s["brand"].lower().startswith("bambu")
@@ -517,13 +527,19 @@ def make_plan(spools, cloud, links, slots=()):
         k = key(s["filament_id"], s["color"])
         matches = free.get(k, []) if k[0] else []
         if matches:
-            c = matches[0]
-            if len(matches) == 1 and len(wanting[k]) == 1:
-                row.update(action="link", cloud=str(c["id"]), tick=not bambu and not c.get("RFID"),
-                           why="Same filament and color is already in the library (%s g)" % to_int(c.get("netWeight")))
+            row["options"] = [["link", str(x["id"]), "Link to %s" % describe(x)] for x in matches] + \
+                [["create", "", "Add as new"]]
+            c = by_id.get(suggested.get(s["id"]))
+            if c:
+                row.update(action="link", cloud=str(c["id"]))
             else:
-                row.update(action="create",
-                           why="%d similar library spools; tick only if this one is not among them" % len(matches))
+                row.update(action="create")
+            if len(matches) == 1 and len(wanting[k]) == 1:
+                row.update(tick=not bambu and not c.get("RFID"),
+                           why="Same filament and color is already in the library")
+            else:
+                row["why"] = "%d opened and %d in the library look the same. Check the choice, then tick" % (
+                    len(wanting[k]), len(matches))
         elif any(looks_like(s, x) for v in free.values() for x in v):
             twins = [x for v in free.values() for x in v if looks_like(s, x)]
             row.update(action="create", why="Library already has something similar: %s. Tick only if this is a different spool"
@@ -556,7 +572,9 @@ def apply_rows(rows, spools, cloud_api, cloud, links, save):
         elif r["action"] in ("link", "update"):
             c = by_id.get(r["cloud"])
             if c is None:
-                raise SyncError("Library spool %s is gone. Refresh and try again." % r["cloud"])
+                raise SyncError("Library spool %s is gone. Sync and try again." % r["cloud"])
+            if any(cid == r["cloud"] and sid != s["id"] for sid, cid in links.items()):
+                raise SyncError("Two spools can't be linked to the same library entry (#%s)." % s["id"])
             if to_int(c.get("netWeight")) != s["net"] or missing_total(c, s):
                 total = missing_total(c, s)
                 cloud_api.set_weight(c, s["net"], total)
@@ -598,13 +616,14 @@ def save_links(links):
     os.replace(path + ".tmp", path)
 
 
-def save_slot_map(slots, links):
+def save_slot_map(slots, links, spools):
     """For the patched Filament Manager: which library entry sits in which slot.
     See patch_filament_manager.py."""
     printers = {}
     for s in slots:
         printers.setdefault(s["printer"], {})["%s:%s" % (s["unit"], s["slot"])] = {
-            "library_id": links.get(s["spool_id"]), "net": to_int(s["net"])}
+            "library_id": links.get(s["spool_id"]), "net": to_int(s["net"]),
+            "filament_id": spools.get(s["spool_id"], {}).get("filament_id", "")}
     path = os.path.join(storage_dir(), "slots.json")
     with open(path + ".tmp", "w", encoding="utf-8") as fh:
         json.dump({"time": time.time(), "printers": printers, "linked": sorted(links.values())}, fh)
@@ -727,29 +746,33 @@ table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:7px 8px;
 td.n{text-align:right;white-space:nowrap}td.i{font-family:ui-monospace,monospace;font-size:12px;opacity:.75}
 .sw{display:inline-block;width:12px;height:12px;border:1px solid #888;border-radius:3px;margin-right:6px;vertical-align:-2px}
 #bar{position:sticky;bottom:0;background:var(--bg);padding:12px 0;display:flex;gap:8px;align-items:center}
-button{padding:6px 14px}#txt{flex:1}#msg{white-space:pre-wrap}#st{opacity:.75}#st.bad{color:#c62828;opacity:1}
+button{padding:6px 14px}select{max-width:260px}#txt{flex:1}#msg{white-space:pre-wrap}#st{opacity:.75}#st.bad{color:#c62828;opacity:1}
 </style></head><body><h1>SpoolEase</h1>
 <p>Linked spools keep their weight in step with SpoolEase. Tick others to add or link them in your Bambu cloud library. Sealed stock is left out. Nothing is ever deleted.</p>
 <table><thead><tr><th></th><th>#</th><th>Spool</th><th>Filament ID</th><th>Slot</th><th>Left</th><th>Linked</th><th>Action</th><th>Why</th></tr></thead><tbody id="b"></tbody></table>
 <div id="bar"><div id="txt"><div id="st"></div><div id="msg">Loading...</div></div><button id="r">Sync now</button><button id="a" disabled>Apply ticked</button></div>
 <script>
 const $=i=>document.getElementById(i),A={create:"Add",link:"Link and set weight",update:"Update weight",none:""};
-let picks={},have=false;
+let picks={},sels={},have=false;
 function busy(t){$("msg").textContent=t;$("a").disabled=$("r").disabled=true}
 orca.onMessage(d=>{
   if(!d)return;
   if(d.status!==undefined){$("st").textContent=d.status;$("st").className=d.bad?"bad":""}
-  if(d.rows){have=true;if(d.reset)picks={};const b=$("b");b.textContent="";d.rows.forEach(r=>{
+  if(d.rows){have=true;if(d.reset){picks={};sels={}}const b=$("b");b.textContent="";d.rows.forEach(r=>{
     const tr=document.createElement("tr"),c=()=>tr.appendChild(document.createElement("td"));
-    let t=c();if(r.action!=="none"){const i=document.createElement("input"),k=r.spool+r.action;i.type="checkbox";i.checked=k in picks?picks[k]:r.tick;i.dataset.s=r.spool;
-      i.dataset.a=r.action;i.onchange=()=>{picks[k]=i.checked};t.append(i)}
+    let t=c(),box=null;if(r.action!=="none"){const i=document.createElement("input"),k=r.spool+r.action;i.type="checkbox";i.checked=k in picks?picks[k]:r.tick;i.dataset.s=r.spool;
+      i.dataset.v=r.action+"|"+r.cloud;box=i;i.onchange=()=>{picks[k]=i.checked};t.append(i)}
     c().textContent=r.spool;t=c();const s=document.createElement("span");s.className="sw";s.style.background=r.color||"transparent";t.append(s,r.name);
     t=c();t.className="i";t.textContent=r.fid;c().textContent=r.slot;t=c();t.className="n";t.textContent=r.net==null?"?":r.net+" g";
-    c().textContent=r.linked?"Yes":"";c().textContent=A[r.action];c().textContent=r.why;b.append(tr)});}
+    c().textContent=r.linked?"Yes":"";t=c();
+    if(r.options){const o=document.createElement("select");r.options.forEach(x=>o.add(new Option(x[2],x[0]+"|"+x[1])));
+      if(r.options.some(x=>x[0]+"|"+x[1]===sels[r.spool]))box.dataset.v=sels[r.spool];o.value=box.dataset.v;
+      o.onchange=()=>{sels[r.spool]=box.dataset.v=o.value;box.checked=true;box.onchange()};t.append(o)}
+    else t.textContent=A[r.action];c().textContent=r.why;b.append(tr)});}
   if(d.msg!==undefined){$("msg").textContent=d.msg;$("r").disabled=false;$("a").disabled=!have}
 });
 $("r").onclick=()=>{busy("Syncing...");orca.postMessage({do:"sync"})};
-$("a").onclick=()=>{const p=[...document.querySelectorAll("input:checked")].map(i=>[i.dataset.s,i.dataset.a]);
+$("a").onclick=()=>{const p=[...document.querySelectorAll("input:checked")].map(i=>[i.dataset.s,...i.dataset.v.split("|")]);
   if(!p.length){$("msg").textContent="Nothing is ticked.";return}busy("Updating the library...");orca.postMessage({do:"apply",picks:p})};
 orca.postMessage({do:"show"});
 </script></body></html>"""
@@ -791,9 +814,16 @@ class SyncSession:
         return self.rows
 
     def apply(self, picks):
-        """picks: (spool id, action) pairs. A row whose action has changed since is skipped."""
-        picks = {tuple(p) for p in picks}
-        chosen = [r for r in self.rows if (r["spool"], r["action"]) in picks and r["action"] != "none"]
+        """picks: (spool id, action, library id) with the last one optional.
+        A pick the current rows no longer offer is skipped."""
+        by_spool, chosen = {r["spool"]: r for r in self.rows}, []
+        for spool, action, *cloud in picks:
+            r = by_spool.get(spool)
+            if not r or action == "none":
+                continue
+            cloud = cloud[0] if cloud else (r["cloud"] if action == r["action"] else "")
+            if (action, cloud) in [(r["action"], r["cloud"])] + [(a, c) for a, c, _ in r.get("options", [])]:
+                chosen.append(dict(r, action=action, cloud=cloud))
         return apply_rows(chosen, self.spools, self.cloud_api, self.cloud, self.links, self.save)
 
     def update_weights(self):
@@ -916,7 +946,7 @@ class Worker(threading.Thread):
             if ready and self.session:
                 try:
                     slots = Console(cfg).slots()
-                    save_slot_map(slots, self.session.links)
+                    save_slot_map(slots, self.session.links, self.session.spools)
                     if cfg["auto_update_weights"] and self.weights_moved(slots):
                         self.sync()
                 except SyncError as e:
@@ -946,7 +976,7 @@ class Worker(threading.Thread):
             self.session, self.spools = session, session.spools
             if write or cfg["auto_update_weights"]:
                 session.update_weights()
-            save_slot_map(session.slots, session.links)
+            save_slot_map(session.slots, session.links, session.spools)
             nets = {s["spool_id"]: session.spools[s["spool_id"]]["net"] for s in session.slots
                     if s["spool_id"] in session.links and s["spool_id"] in session.spools}
             # Capped at the spool's full weight, like what was sent, or a spool

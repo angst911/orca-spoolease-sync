@@ -46,8 +46,9 @@ When several spools look the same, the tab suggests the closest weights and lets
 - OrcaSlicer 2.5. Used with 2.5.4 on Windows; other systems are untested.
 - The Open Bambu Networking plugin, signed in to your Bambu account
 - The Bambu Filament Manager plugin, to see the library
-- A SpoolEase console reachable over HTTPS with a certificate your computer trusts. The console's own
-  self-signed certificate is not accepted; a reverse proxy works.
+- A SpoolEase console reachable over HTTPS. The console's own certificate is self-signed, so either put
+  it behind a reverse proxy with a trusted certificate, or turn on
+  [*Accept any certificate from SpoolEase*](#self-signed-certificates).
 
 ## Install
 
@@ -56,7 +57,8 @@ When several spools look the same, the tab suggests the closest weights and lets
 3. In OrcaSlicer's Plugins window, choose *Install local plugin* and pick the file. Turn it on and
    allow what it asks for: access to `api.bambulab.com` and running in the background.
 4. In the plugin's *Config* tab, under *SpoolEase sync*, enter the SpoolEase API address
-   (`https://...`) and the token, then save.
+   (`https://...`) and the token, then save. If you connect straight to the console, see
+   [Self-signed certificates](#self-signed-certificates).
 5. Open the *SpoolEase* tab. OrcaSlicer asks to allow access to your console's address; allow it, then
    press *Sync now*. With many plugin tabs, it may be under the small arrow at the end of the tab bar.
 6. Check the list, tick the spools you want, and press *Apply ticked*. Bambu-branded spools start
@@ -71,6 +73,20 @@ If AMS slots without a Bambu RFID tag don't match your library, see
 
 **Remove:** remove it in the Plugins window. Entries already in your Bambu library stay there. The
 plugin's data folder (see below) may be left behind and can be deleted.
+
+### Self-signed certificates
+
+By default the plugin connects only if your computer trusts the console's certificate. If yours is
+self-signed, the tab says "The certificate of SpoolEase ... is not trusted". You can:
+
+- put the console behind a reverse proxy with a trusted certificate, or add its certificate to your
+  computer's trust store (safest), or
+- turn on *Accept any certificate from SpoolEase* in the *Config* tab.
+
+That option is less safe. The connection is still encrypted, but the plugin can no longer tell whether
+it is really talking to your console, so another device on the network could pose as it and read your
+API token. Use it only on a network you trust. It never applies to Bambu's cloud, whose certificate is
+always checked.
 
 ## What runs in the background
 

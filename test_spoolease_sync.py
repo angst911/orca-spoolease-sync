@@ -180,6 +180,28 @@ class Check(unittest.TestCase):
         self.assertEqual(self.st(300, "GFSNL04", "#161616")[0], "low")
 
 
+class Certificates(unittest.TestCase):
+    """Which connections skip the certificate check."""
+    def contexts(self, call):
+        seen = []
+        class Conn:
+            def __init__(self, host, port, timeout, context): seen.append((context.verify_mode, context.check_hostname))
+            def request(self, *a, **k): raise OSError("stop")
+            def close(self): pass
+        old, m.http.client.HTTPSConnection = m.http.client.HTTPSConnection, Conn
+        try:
+            with self.assertRaises(m.SyncError): call()
+        finally: m.http.client.HTTPSConnection = old
+        return seen
+    def test_only_the_console_and_only_when_chosen(self):
+        cfg, on, off = {**m.DEFAULTS, "console_url": "https://x", "api_token": "t"}, (m.ssl.CERT_REQUIRED, True), (m.ssl.CERT_NONE, False)
+        skip = dict(cfg, skip_cert_check=True)
+        for c, want in ((cfg, on), (dict(cfg, skip_cert_check="false"), on), (skip, off)):
+            self.assertEqual(self.contexts(m.Console(c).slots) + self.contexts(m.Console(c).spools), [want] * 2)
+        cloud = m.Cloud.__new__(m.Cloud); cloud.host, cloud.headers = "x", {}
+        self.assertEqual(self.contexts(cloud.list), [on])
+
+
 class Glue(unittest.TestCase):
     def test_loads_like_orca(self):
         reg, perms = [], {}

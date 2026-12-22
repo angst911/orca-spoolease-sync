@@ -6,7 +6,7 @@
 # name = "SpoolEase Sync"
 # description = "Copies opened spools and their remaining weight from a SpoolEase console into the Bambu cloud library shown by Bambu Filament Manager, and checks after slicing that the loaded spools hold enough filament."
 # author = "Local"
-# version = "0.2.1"
+# version = "0.3.0"
 # ///
 """SpoolEase -> Bambu Filament Manager.
 
@@ -49,11 +49,12 @@ try:
 except ImportError:  # offline tests
     orca = None
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULTS = {
     "console_url": "",
     "api_token": "",
+    "skip_cert_check": False,
     "auto_update_weights": True,
     "notify_when_ok": True,
     "near_limit_g": 20,
@@ -217,8 +218,11 @@ def to_int(v):
         return None
 
 
-def https_json(host, port, method, path, headers, body=None, raw=False, who="server"):
+def https_json(host, port, method, path, headers, body=None, raw=False, who="server", verify=True):
     ctx = ssl.create_default_context()
+    if not verify:  # only ever the console, and only if the user chose it
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
     conn = http.client.HTTPSConnection(host, port, timeout=TIMEOUT_S, context=ctx)
     try:
         data = json.dumps(body).encode("utf-8") if body is not None else None
@@ -227,6 +231,8 @@ def https_json(host, port, method, path, headers, body=None, raw=False, who="ser
         payload, status = resp.read(), resp.status
     except PermissionError as e:
         raise SyncError("OrcaSlicer has not allowed access to %s yet. Allow it, then try again." % host) from e
+    except ssl.SSLCertVerificationError as e:
+        raise SyncError("The certificate of %s (%s) is not trusted: %s" % (who, host, e.verify_message)) from e
     except (OSError, http.client.HTTPException) as e:
         raise SyncError("Could not reach %s (%s): %s" % (who, host, e)) from e
     finally:
@@ -355,14 +361,15 @@ class Console:
             raise SyncError("No SpoolEase API token yet. Add one in this plugin's settings.")
         self.host, self.port = url.hostname, url.port or 443
         self.headers = {"Authorization": "Bearer " + cfg["api_token"].strip()}
+        self.verify = cfg.get("skip_cert_check") is not True
 
     def spools(self):
         return parse_store(https_json(self.host, self.port, "GET", "/api/internal/store-backup",
-                                      self.headers, raw=True, who="SpoolEase"))
+                                      self.headers, raw=True, who="SpoolEase", verify=self.verify))
 
     def slots(self):
         return parse_slots(https_json(self.host, self.port, "GET", "/api/internal/printers/slots",
-                                      self.headers, who="SpoolEase"))
+                                      self.headers, who="SpoolEase", verify=self.verify))
 
 
 # ----------------------------------------------------------------- Bambu cloud
@@ -784,11 +791,13 @@ small{display:block;opacity:.75;margin:-6px 0 12px}</style></head><body>
 <label>SpoolEase API address (https://...)<input type="text" id="console_url"></label>
 <label>SpoolEase API token<input type="password" id="api_token" autocomplete="off"></label>
 <small>Create one in SpoolEase: gear icon, API tab. OrcaSlicer stores it unencrypted.</small>
+<label><input type="checkbox" id="skip_cert_check"> Accept any certificate from SpoolEase, such as a self-signed one</label>
+<small>Less safe: another device on your network could pose as the console and read your API token. Only use this on a network you trust. Bambu's certificate is always checked.</small>
 <label><input type="checkbox" id="auto_update_weights"> Keep linked spools' weights up to date in the background</label>
 <label><input type="checkbox" id="notify_when_ok"> Also notify when there is enough filament</label>
 <button id="s">Save</button> <span id="m"></span>
 <script>
-const D=__DEFAULTS__,T=["console_url","api_token"],C=["auto_update_weights","notify_when_ok"],$=i=>document.getElementById(i);let cur={};
+const D=__DEFAULTS__,T=["console_url","api_token"],C=["skip_cert_check","auto_update_weights","notify_when_ok"],$=i=>document.getElementById(i);let cur={};
 function show(c){cur=Object.assign({},D,c||{});T.forEach(k=>$(k).value=cur[k]);C.forEach(k=>$(k).checked=!!cur[k])}
 show(orca.getConfig());if(orca.onConfig)orca.onConfig(show);
 $("s").onclick=()=>{T.forEach(k=>cur[k]=$(k).value.trim());C.forEach(k=>cur[k]=$(k).checked);orca.saveConfig(cur);$("m").textContent="Saved"};

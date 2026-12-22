@@ -180,6 +180,30 @@ class Check(unittest.TestCase):
         self.assertEqual(self.st(300, "GFSNL04", "#161616")[0], "low")
 
 
+class LongNames(unittest.TestCase):
+    def send(self, name, limit, status=400, text="too long"):
+        cloud, sent = m.Cloud.__new__(m.Cloud), []
+        def call(method, path, body):
+            sent.append(body["displayName"])
+            if len(sent[-1]) > limit:
+                e = m.SyncError(text); e.status = status; raise e
+        cloud._call = call
+        try: cloud.create({"displayName": name, "note": "n"})
+        except m.SyncError: sent.append("FAILED")
+        return sent
+    def test_retries_with_a_shorter_name(self):
+        full, plain = "Bambu PLA Basic Cocoa Brown (10802)", "Bambu PLA Basic Cocoa Brown"
+        self.assertEqual(self.send(full, 50), [full])
+        self.assertEqual(self.send(full, 32), [full, plain])
+        self.assertEqual(self.send(full, 32, 500), [full, plain])
+        self.assertEqual(self.send(full, 24), [full, plain, "Bambu PLA Basic Cocoa"])
+        self.assertEqual(self.send(full, 0), [full, plain, "Bambu PLA Basic Cocoa", "FAILED"])
+        self.assertEqual(self.send("X" * 40, 24), ["X" * 40, "X" * 24])
+    def test_other_errors_are_not_retried(self):
+        for status, text in ((401, "login"), (500, "oops"), (None, "timed out, too long")):
+            self.assertEqual(self.send("Bambu PLA (10802)", 5, status, text), ["Bambu PLA (10802)", "FAILED"])
+
+
 class Certificates(unittest.TestCase):
     """Which connections skip the certificate check."""
     def contexts(self, call):

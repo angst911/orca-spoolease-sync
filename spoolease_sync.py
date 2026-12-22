@@ -6,7 +6,7 @@
 # name = "SpoolEase Sync"
 # description = "Copies opened spools and their remaining weight from a SpoolEase console into the Bambu cloud library shown by Bambu Filament Manager, and checks after slicing that the loaded spools hold enough filament."
 # author = "Local"
-# version = "0.3.0"
+# version = "0.3.1"
 # ///
 """SpoolEase -> Bambu Filament Manager.
 
@@ -49,7 +49,7 @@ try:
 except ImportError:  # offline tests
     orca = None
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULTS = {
     "console_url": "",
@@ -64,6 +64,8 @@ POLL_INTERVAL_S = 60     # quick look at the loaded spools
 RETRY_INTERVAL_S = 120
 MIN_CHANGE_G = 5         # while printing; smaller changes go out once the weight settles
 TIMEOUT_S = 20
+SAFE_NAME = 24           # characters; Bambu refused more than 30 in December 2026
+TOO_LONG_RE = re.compile(r"too long|length|exceed|maximum", re.I)
 NOTE_RE = re.compile(r"\bSpoolEase #(\d+)\b")
 
 # Bambu's filament id -> [OrcaSlicer's id for the same product, vendor, type, name].
@@ -176,7 +178,7 @@ ORCA_TO_BAMBU = {row[0]: bambu for bambu, row in BAMBU_IDS.items()}
 
 
 class SyncError(Exception):
-    pass
+    status = None  # HTTP status, when a server answered with an error
 
 
 def log(msg):
@@ -240,8 +242,10 @@ def https_json(host, port, method, path, headers, body=None, raw=False, who="ser
     if status == 401:
         raise SyncError("%s rejected the login (401)." % who)
     if not 200 <= status < 300:
-        raise SyncError("%s answered HTTP %d to %s %s: %s" % (
+        err = SyncError("%s answered HTTP %d to %s %s: %s" % (
             who, status, method, path.split("?")[0], payload[:200].decode("utf-8", "replace")))
+        err.status = status
+        raise err
     if raw:
         return payload
     if not payload.strip():
@@ -415,13 +419,30 @@ class Cloud:
         return out
 
     def create(self, body):
-        self._call("POST", self.PATH, body)
+        """Bambu refuses names that are too long (over 30 characters in December
+        2026), so a rejected entry is sent again with a shorter one."""
+        names = shorter_names(body["displayName"])
+        for i, name in enumerate(names):
+            try:
+                return self._call("POST", self.PATH, dict(body, displayName=name))
+            except SyncError as e:
+                log("create %r (%d characters): %s" % (name, len(name), e))
+                if i + 1 == len(names) or not (e.status in (400, 413, 422) or
+                                               e.status and TOO_LONG_RE.search(str(e))):
+                    raise
 
     def set_weight(self, spool, net, total=None):
         body = {"id": int(spool["id"]), "netWeight": int(net), "filamentName": spool.get("filamentName") or "Filament"}
         if total:
             body["totalNetWeight"] = int(total)
         self._call("PUT", self.PATH, body)
+
+
+def shorter_names(name):
+    """The name, then without a color code like "(10802)", then cut to SAFE_NAME."""
+    plain = re.sub(r"\s*\(\d+\)$", "", name)
+    short = plain if len(plain) <= SAFE_NAME else plain[:SAFE_NAME + 1].rsplit(" ", 1)[0][:SAFE_NAME]
+    return list(dict.fromkeys((name, plain, short)))
 
 
 def create_body(s):
@@ -939,6 +960,7 @@ class Worker(threading.Thread):
             done = self.session.apply(picks)
             msg = "Added %(create)d, linked %(link)d, updated %(update)d. Refresh Filament Manager to see it." % done
         except SyncError as e:
+            log("apply: %s" % e)
             msg = "Stopped: %s" % e
         self.sync(asked=True, msg=msg, reset=True)
 

@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+links.json
+store*.txt
+slots*.json
+*.gcode

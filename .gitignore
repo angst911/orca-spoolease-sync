@@ -4,3 +4,4 @@ links.json
 store*.txt
 slots*.json
 *.gcode
+filament_manager_ams_match.py

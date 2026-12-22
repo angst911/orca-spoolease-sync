@@ -9,11 +9,21 @@ Unofficial; not affiliated with SpoolEase, Bambu Lab or OrcaSlicer.
 
 ## Parts
 
-- **SpoolEase sync** opens a window listing what would change in the library. Nothing is added or
-  linked until you press *Apply ticked*. Linked spools then get weight-only updates about every
-  10 minutes while OrcaSlicer is open, once the weight has changed by at least 5 g.
+- **SpoolEase** is a tab listing your opened spools and what would change in the library. Nothing is
+  added or linked until you press *Apply ticked*.
+- **SpoolEase sync** holds the settings. Running it syncs weights right away.
 - **SpoolEase check** runs after each slice, compares the grams needed with what the console says is
   in each slot, and shows a notification. It never blocks a slice or a print.
+
+## How weights stay in step
+
+- What is left is the last weighing minus the empty spool and the filament printed since, the same
+  sum the console shows.
+- While OrcaSlicer is open, loaded spools are looked at every minute and linked spools are fully
+  compared every 10 minutes. During a print a change of 5 g is sent; the rest follows when it settles.
+- SpoolEase wins: a weight edited by hand in the library is overwritten.
+- Each spool is tracked by its SpoolEase number and the id of its library entry. A filament ID names
+  a product, not a spool, so it is only used to find and double-check matches.
 
 ## Requirements
 
@@ -26,10 +36,26 @@ Unofficial; not affiliated with SpoolEase, Bambu Lab or OrcaSlicer.
 ## Install
 
 1. In OrcaSlicer's Plugins window, choose *Install local plugin* and pick `spoolease_sync.py`.
-2. In the plugin's *Config* tab, enter the SpoolEase API address and token, then save.
-3. Use the run icon on the *SpoolEase sync* row. OrcaSlicer asks to allow access to your console's
-   address the first time; allow it, then press *Refresh*.
+2. In the plugin's *Config* tab, under *SpoolEase sync*, enter the SpoolEase API address and token, then save.
+3. Open the *SpoolEase* tab. OrcaSlicer asks to allow access to your console's address the first
+   time; allow it, then press *Sync now*. With many plugin tabs it may be under the small arrow at
+   the end of the tab bar.
 4. For the check, select *SpoolEase check* under Process settings > Others > Slicing Pipeline Plugin.
+
+## Matching AMS slots in Bambu Filament Manager
+
+OrcaSlicer 2.5 reports its own filament IDs for AMS slots (`OF...`) while Bambu's library stores
+Bambu's (`GF...`). Bambu Filament Manager 0.3.0 compares them as they are, so slots without a Bambu
+RFID tag never match a library spool. This makes a corrected copy of your installed version:
+
+```
+python patch_filament_manager.py
+```
+
+Install the resulting `filament_manager_ams_match.py` as a local plugin and turn the original off,
+so that only one of them is active. While SpoolEase Sync is running, the copy also uses the
+console's slot list, which tells apart spools of the same product and color. The copy does not
+update itself. The original has no license, so please do not redistribute the copy.
 
 ## Good to know
 

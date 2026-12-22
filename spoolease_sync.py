@@ -6,18 +6,25 @@
 # name = "SpoolEase Sync"
 # description = "Copies opened spools and their remaining weight from a SpoolEase console into the Bambu cloud library shown by Bambu Filament Manager, and checks after slicing that the loaded spools hold enough filament."
 # author = "Local"
-# version = "0.1.2"
+# version = "0.2.0"
 # ///
 """SpoolEase -> Bambu Filament Manager.
 
-Two capabilities:
+Three capabilities:
 
-* "SpoolEase sync" (script): opens a window listing what would change in the
-  Bambu cloud library. Nothing is added or linked until Apply is pressed. Spools
-  linked that way then get weight-only updates in the background.
+* "SpoolEase" (page): a tab listing the opened spools and what would change in
+  the Bambu cloud library. Nothing is added or linked until Apply is pressed.
+* "SpoolEase sync" (script): holds the settings; running it syncs weights now.
 * "SpoolEase check" (slicing pipeline): after slicing, compares the grams needed
   with the spools the console says are in each slot, and shows a notification.
   It never blocks or changes a slice.
+
+One background thread does all the work. It keeps the weights of linked spools
+in step with the console, which counts filament used since the last weighing.
+
+A spool is tracked by its SpoolEase id and the id of its library entry. Filament
+ids name a product, not a spool (two gray PLA Basic spools share one), so they
+only serve to find and to double-check matches.
 
 The console is only read (GET). Cloud spools are never deleted.
 The Bambu login is the one Open Bambu Networking keeps in obn.auth.json, the
@@ -42,7 +49,7 @@ try:
 except ImportError:  # offline tests
     orca = None
 
-VERSION = "0.1.2"
+VERSION = "0.2.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULTS = {
     "console_url": "",
@@ -51,8 +58,10 @@ DEFAULTS = {
     "notify_when_ok": True,
     "near_limit_g": 20,
 }
-UPDATE_INTERVAL_S = 600
-MIN_AUTO_CHANGE_G = 5
+UPDATE_INTERVAL_S = 600  # full comparison with the library
+POLL_INTERVAL_S = 60     # quick look at the loaded spools
+RETRY_INTERVAL_S = 120
+MIN_CHANGE_G = 5         # while printing; smaller changes go out once the weight settles
 TIMEOUT_S = 20
 NOTE_RE = re.compile(r"\bSpoolEase #(\d+)\b")
 
@@ -188,6 +197,19 @@ def norm_hex(color):
     return ""
 
 
+def to_float(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def clamp_net(net, total):
+    """Whole grams between empty and full, or None when unknown."""
+    net = to_int(net)
+    return None if net is None else max(0, min(net, total or net))
+
+
 def to_int(v):
     try:
         return int(round(float(v)))
@@ -267,12 +289,13 @@ def parse_store(raw):
             continue  # blank or a dashed-out deleted record
         if len(row) < SPOOL_FIELDS:
             raise SyncError("Spool %s has %d fields, expected %d." % (row[0], len(row), SPOOL_FIELDS))
-        gross, core, total = to_int(row[11]), to_int(row[9]), to_int(row[8])
+        gross, core, new, total = (to_int(row[i]) for i in (11, 9, 10, 8))
+        if core is None and new is not None and total is not None:
+            core = new - total
         net = None
         if gross is not None and core is not None:
-            net = max(0, gross - core)
-            if total:
-                net = min(net, total)
+            # Same sum as the console: the last weighing minus what was printed since.
+            net = clamp_net(gross - core - to_float(row[17]), total)
         spools[row[0]] = {
             "id": row[0], "type": row[2].strip(), "subtype": row[3].strip(), "color_name": row[4].strip(),
             "color": norm_hex(row[5].split(";")[0]), "brand": row[7].strip(), "total": total or 1000,
@@ -304,9 +327,21 @@ def parse_slots(data):
             for s in g.get("slots") or []:
                 if s.get("spool_id"):
                     out.append({"printer": str(p.get("native_id") or ""), "label": slot_label(g, s),
+                                "unit": str(g.get("native_id")), "slot": str(s.get("native_id")),
                                 "spool_id": str(s["spool_id"]), "type": s.get("spool_material_type") or "",
                                 "net": s.get("weight_net")})
     return out
+
+
+def use_live_weights(spools, slots):
+    """Loaded spools: the slot weight includes the print in progress, which the
+    backup only gets later."""
+    for s in slots:
+        spool = spools.get(s["spool_id"])
+        if spool and s["net"] is not None:
+            spool["net"] = clamp_net(s["net"], spool["total"])
+            spool["opened"] = True
+    return spools
 
 
 class Console:
@@ -454,7 +489,9 @@ def make_plan(spools, cloud, links, slots=()):
     rows = []
     for s in sorted(todo, key=lambda x: int(x["id"])):
         bambu = s["brand"].lower().startswith("bambu")
+        known = BAMBU_IDS.get(s["filament_id"])
         row = {"spool": s["id"], "name": spool_name(s), "color": s["color"], "net": s["net"],
+               "fid": known[0] if known else s["filament_id"], "linked": s["id"] in links,
                "slot": where.get(s["id"], ""), "cloud": "", "tick": False, "action": "none", "why": ""}
         rows.append(row)
         if s["net"] is None:
@@ -470,6 +507,9 @@ def make_plan(spools, cloud, links, slots=()):
                 row["why"] = "Up to date"
             else:
                 row.update(action="update", tick=True, why="Library says %s g" % ("?" if old is None else old))
+            theirs = canon_id(c.get("filamentId"))
+            if theirs and s["filament_id"] and theirs != s["filament_id"]:
+                row["why"] += ". Check this link: the library entry has a different filament ID"
             twins = [x for v in free.values() for x in v if looks_like(s, x)]
             if twins:
                 row["why"] += ". Possible duplicate in the library: " + ", ".join(describe(x) for x in twins)
@@ -518,7 +558,11 @@ def apply_rows(rows, spools, cloud_api, cloud, links, save):
             if c is None:
                 raise SyncError("Library spool %s is gone. Refresh and try again." % r["cloud"])
             if to_int(c.get("netWeight")) != s["net"] or missing_total(c, s):
-                cloud_api.set_weight(c, s["net"], missing_total(c, s))
+                total = missing_total(c, s)
+                cloud_api.set_weight(c, s["net"], total)
+                c["netWeight"] = s["net"]
+                if total:
+                    c["totalNetWeight"] = total
             links[s["id"]] = r["cloud"]
             save(links)
         else:
@@ -554,26 +598,17 @@ def save_links(links):
     os.replace(path + ".tmp", path)
 
 
-_sync_lock = threading.Lock()
-
-
-def update_linked_weights(cfg):
-    """Background pass: weight only, and only spools already linked."""
-    with _sync_lock:
-        saved = load_links()
-        if not saved:
-            return 0
-        spools, api = Console(cfg).spools(), Cloud()
-        n = 0
-        by_id = {str(c.get("id")): c for c in api.list()}
-        for sid, cid in saved.items():
-            s, c = spools.get(sid), by_id.get(cid)
-            if not s or not c or s["net"] is None:
-                continue
-            if abs((to_int(c.get("netWeight")) or 0) - s["net"]) >= MIN_AUTO_CHANGE_G:
-                api.set_weight(c, s["net"], missing_total(c, s))
-                n += 1
-        return n
+def save_slot_map(slots, links):
+    """For the patched Filament Manager: which library entry sits in which slot.
+    See patch_filament_manager.py."""
+    printers = {}
+    for s in slots:
+        printers.setdefault(s["printer"], {})["%s:%s" % (s["unit"], s["slot"])] = {
+            "library_id": links.get(s["spool_id"]), "net": to_int(s["net"])}
+    path = os.path.join(storage_dir(), "slots.json")
+    with open(path + ".tmp", "w", encoding="utf-8") as fh:
+        json.dump({"time": time.time(), "printers": printers, "linked": sorted(links.values())}, fh)
+    os.replace(path + ".tmp", path)
 
 
 # ----------------------------------------------------------------- slice check
@@ -682,35 +717,41 @@ def check_message(rows):
     return "; ".join(parts) or "enough filament loaded for this plate"
 
 
-# ---------------------------------------------------------------- sync window
+# ------------------------------------------------------------------------ tab
 
 PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><style>
-:root{color-scheme:light dark}
-body{font:13px system-ui,sans-serif;margin:16px;background:Canvas;color:CanvasText}
-h1{font-size:17px;margin:0 0 4px}p{margin:0 0 12px;opacity:.75}
-table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #8884}
-td.n{text-align:right;white-space:nowrap}.sw{display:inline-block;width:12px;height:12px;border:1px solid #888;border-radius:3px;margin-right:6px;vertical-align:-2px}
-#bar{position:sticky;bottom:0;background:Canvas;padding:12px 0;display:flex;gap:8px;align-items:center}
-button{padding:6px 14px}#msg{flex:1;white-space:pre-wrap}
-</style></head><body><h1>SpoolEase to Bambu Filament Manager</h1>
-<p>Ticked rows will be changed in your Bambu cloud library. Sealed stock is left out. Nothing is ever deleted.</p>
-<table><thead><tr><th></th><th>#</th><th>Spool</th><th>Slot</th><th>Left</th><th>Action</th><th>Why</th></tr></thead><tbody id="b"></tbody></table>
-<div id="bar"><span id="msg">Loading...</span><button id="r">Refresh</button><button id="a" disabled>Apply ticked</button></div>
+:root{color-scheme:light dark;--bg:var(--orca-bg,Canvas);--fg:var(--orca-fg,CanvasText)}
+body{font:13px system-ui,sans-serif;margin:0;padding:20px 24px 0;background:var(--bg);color:var(--fg)}
+h1{font-size:18px;margin:0 0 4px}p{margin:0 0 14px;opacity:.75}
+table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:7px 8px;border-bottom:1px solid #8884}
+td.n{text-align:right;white-space:nowrap}td.i{font-family:ui-monospace,monospace;font-size:12px;opacity:.75}
+.sw{display:inline-block;width:12px;height:12px;border:1px solid #888;border-radius:3px;margin-right:6px;vertical-align:-2px}
+#bar{position:sticky;bottom:0;background:var(--bg);padding:12px 0;display:flex;gap:8px;align-items:center}
+button{padding:6px 14px}#txt{flex:1}#msg{white-space:pre-wrap}#st{opacity:.75}#st.bad{color:#c62828;opacity:1}
+</style></head><body><h1>SpoolEase</h1>
+<p>Linked spools keep their weight in step with SpoolEase. Tick others to add or link them in your Bambu cloud library. Sealed stock is left out. Nothing is ever deleted.</p>
+<table><thead><tr><th></th><th>#</th><th>Spool</th><th>Filament ID</th><th>Slot</th><th>Left</th><th>Linked</th><th>Action</th><th>Why</th></tr></thead><tbody id="b"></tbody></table>
+<div id="bar"><div id="txt"><div id="st"></div><div id="msg">Loading...</div></div><button id="r">Sync now</button><button id="a" disabled>Apply ticked</button></div>
 <script>
 const $=i=>document.getElementById(i),A={create:"Add",link:"Link and set weight",update:"Update weight",none:""};
+let picks={},have=false;
 function busy(t){$("msg").textContent=t;$("a").disabled=$("r").disabled=true}
 orca.onMessage(d=>{
-  if(d.rows){const b=$("b");b.textContent="";d.rows.forEach(r=>{
+  if(!d)return;
+  if(d.status!==undefined){$("st").textContent=d.status;$("st").className=d.bad?"bad":""}
+  if(d.rows){have=true;if(d.reset)picks={};const b=$("b");b.textContent="";d.rows.forEach(r=>{
     const tr=document.createElement("tr"),c=()=>tr.appendChild(document.createElement("td"));
-    let t=c();if(r.action!=="none"){const i=document.createElement("input");i.type="checkbox";i.checked=r.tick;i.dataset.s=r.spool;t.append(i)}
+    let t=c();if(r.action!=="none"){const i=document.createElement("input"),k=r.spool+r.action;i.type="checkbox";i.checked=k in picks?picks[k]:r.tick;i.dataset.s=r.spool;
+      i.dataset.a=r.action;i.onchange=()=>{picks[k]=i.checked};t.append(i)}
     c().textContent=r.spool;t=c();const s=document.createElement("span");s.className="sw";s.style.background=r.color||"transparent";t.append(s,r.name);
-    c().textContent=r.slot;t=c();t.className="n";t.textContent=r.net==null?"?":r.net+" g";c().textContent=A[r.action];c().textContent=r.why;b.append(tr)});}
-  $("msg").textContent=d.msg||"";$("r").disabled=false;$("a").disabled=!d.rows;
+    t=c();t.className="i";t.textContent=r.fid;c().textContent=r.slot;t=c();t.className="n";t.textContent=r.net==null?"?":r.net+" g";
+    c().textContent=r.linked?"Yes":"";c().textContent=A[r.action];c().textContent=r.why;b.append(tr)});}
+  if(d.msg!==undefined){$("msg").textContent=d.msg;$("r").disabled=false;$("a").disabled=!have}
 });
-$("r").onclick=()=>{busy("Loading...");orca.postMessage({do:"refresh"})};
-$("a").onclick=()=>{const p=[...document.querySelectorAll("input:checked")].map(i=>i.dataset.s);
-  if(!p.length){$("msg").textContent="Nothing is ticked.";return}busy("Updating the library...");orca.postMessage({do:"apply",spools:p})};
-orca.postMessage({do:"refresh"});
+$("r").onclick=()=>{busy("Syncing...");orca.postMessage({do:"sync"})};
+$("a").onclick=()=>{const p=[...document.querySelectorAll("input:checked")].map(i=>[i.dataset.s,i.dataset.a]);
+  if(!p.length){$("msg").textContent="Nothing is ticked.";return}busy("Updating the library...");orca.postMessage({do:"apply",picks:p})};
+orca.postMessage({do:"show"});
 </script></body></html>"""
 
 SETTINGS_PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><style>
@@ -732,34 +773,41 @@ $("s").onclick=()=>{T.forEach(k=>cur[k]=$(k).value.trim());C.forEach(k=>cur[k]=$
 
 
 class SyncSession:
-    """What the window shows and does; separate from OrcaSlicer so it can be tested."""
+    """One comparison of the console with the library; knows nothing about OrcaSlicer."""
 
     def __init__(self, cfg, console=None, cloud=None, load=load_links, save=save_links):
         self.console, self.cloud_api = console or Console(cfg), cloud or Cloud()
         self.load, self.save = load, save
 
     def refresh(self):
-        self.spools = self.console.spools()
+        self.slots = self.console.slots()
+        self.spools = use_live_weights(self.console.spools(), self.slots)
         self.cloud = self.cloud_api.list()
-        try:
-            slots = self.console.slots()
-        except SyncError as e:
-            log("slots: %s" % e)
-            slots = []
         self.links = resolve_links(self.spools, self.cloud, self.load())
-        self.rows = make_plan(self.spools, self.cloud, self.links, slots)
+        return self.plan()
+
+    def plan(self):
+        self.rows = make_plan(self.spools, self.cloud, self.links, self.slots)
         return self.rows
 
-    def apply(self, ids):
-        chosen = [r for r in self.rows if r["spool"] in ids and r["action"] != "none"]
-        done = apply_rows(chosen, self.spools, self.cloud_api, self.cloud, self.links, self.save)
-        return "Added %(create)d, linked %(link)d, updated %(update)d." % done
+    def apply(self, picks):
+        """picks: (spool id, action) pairs. A row whose action has changed since is skipped."""
+        picks = {tuple(p) for p in picks}
+        chosen = [r for r in self.rows if (r["spool"], r["action"]) in picks and r["action"] != "none"]
+        return apply_rows(chosen, self.spools, self.cloud_api, self.cloud, self.links, self.save)
+
+    def update_weights(self):
+        """Weight only, and only spools already linked."""
+        n = self.apply([(r["spool"], "update") for r in self.rows if r["action"] == "update"])["update"]
+        self.plan()
+        return n
 
 
 # ------------------------------------------------------------ OrcaSlicer glue
 
 _settings_owner = None
-_checks = queue.Queue()
+_page = None
+_jobs = queue.Queue()
 
 
 def settings():
@@ -778,66 +826,153 @@ def notify(text, important):
         level.ImportantNotificationLevel if important else level.RegularNotificationLevel, "SpoolEase: " + text)
 
 
+def post(data):
+    if _page is not None:
+        _page.post_message(data)
+
+
 class Worker(threading.Thread):
-    """Runs slice checks and the background weight updates off the UI and slicing threads."""
+    """Does everything that talks to the console or the cloud, one job at a time,
+    so two syncs can never add the same spool twice."""
 
     def __init__(self):
         super().__init__(name="spoolease-sync", daemon=True)
         self.stopping = False
-        self.spools = {}
+        self.spools = {}      # for the slice check: color and filament id
+        self.session = None
+        self.sent = {}        # loaded, linked spools: weight at the last sync
+        self.seen = {}        # and at the last quick look
+        self.failures = 0
+        self.last_need = None
+        self.status = {"status": "Not synced yet.", "bad": False}
+        self.next_poll = self.next_sync = time.monotonic() + 15
 
     def stop(self):
         self.stopping = True
-        _checks.put(None)
+        _jobs.put(None)
 
     def run(self):
-        next_update, last = time.monotonic() + 30, None
         while not self.stopping:
             try:
-                need = _checks.get(timeout=max(1, next_update - time.monotonic()))
+                job = _jobs.get(timeout=max(0.1, min(self.next_poll, self.next_sync) - time.monotonic()))
             except queue.Empty:
-                need = None
-            if self.stopping:
+                job = ("tick", None)
+            if job is None or self.stopping:
                 return
-            if need:
-                # The step can run more than once for one slice.
-                if last and last[0] == need and time.monotonic() - last[1] < 20:
-                    continue
-                last = (need, time.monotonic())
-                self.guard(lambda: self.slice_check(need), "Could not check the filament: ")
-            if time.monotonic() >= next_update:
-                next_update = time.monotonic() + UPDATE_INTERVAL_S
-                cfg = settings()
-                if cfg["auto_update_weights"] and cfg["console_url"] and cfg["api_token"]:
-                    self.guard(lambda: update_linked_weights(cfg), None)
+            try:
+                getattr(self, "do_" + job[0])(job[1])
+            except Exception as e:  # noqa: BLE001 - the thread has to survive anything
+                log("%s: %r" % (job[0], e))
 
-    def guard(self, fn, prefix):
+    # jobs
+
+    def do_check(self, need):
+        # The step can run more than once for one slice.
+        now = time.monotonic()
+        if self.last_need and self.last_need[0] == need and now - self.last_need[1] < 20:
+            return
+        self.last_need = (need, now)
         try:
-            fn()
-        except Exception as e:  # noqa: BLE001 - the thread has to survive anything
-            log("%s%r" % (prefix or "background update: ", e))
-            if prefix and not self.stopping:
-                try:
-                    notify(prefix + str(e), True)
-                except Exception as e2:  # noqa: BLE001
-                    log("notify: %r" % e2)
+            cfg = settings()
+            console = Console(cfg)
+            slots = console.slots()
+            if any(s["spool_id"] not in self.spools for s in slots):
+                self.spools = console.spools()
+            status, rows = check(need, slots, self.spools, cfg["near_limit_g"])
+            if status != "ok" or cfg["notify_when_ok"]:
+                notify(check_message(rows), status != "ok")
+        except SyncError as e:
+            notify("Could not check the filament: %s" % e, True)
 
-    def slice_check(self, need):
+    def do_show(self, _):
+        """The tab was opened."""
+        if self.session:
+            post({**self.status, "rows": self.session.rows, "msg": ""})
+        self.sync(asked=True)
+
+    def do_sync(self, _):
+        self.sync(asked=True, write=True)
+
+    def do_apply(self, picks):
+        if not self.session:
+            return self.sync(asked=True)
+        try:
+            done = self.session.apply(picks)
+            msg = "Added %(create)d, linked %(link)d, updated %(update)d. Refresh Filament Manager to see it." % done
+        except SyncError as e:
+            msg = "Stopped: %s" % e
+        self.sync(asked=True, msg=msg, reset=True)
+
+    def do_tick(self, _):
+        now = time.monotonic()
         cfg = settings()
-        console = Console(cfg)
-        slots = console.slots()
-        if any(s["spool_id"] not in self.spools for s in slots):
-            self.spools = console.spools()  # only for each spool's color and filament id
-        status, rows = check(need, slots, self.spools, cfg["near_limit_g"])
-        if status != "ok" or cfg["notify_when_ok"]:
-            notify(check_message(rows), status != "ok")
+        ready = cfg["console_url"] and cfg["api_token"]
+        if now >= self.next_sync:
+            if ready:
+                return self.sync()
+            self.next_sync = now + POLL_INTERVAL_S
+        if now >= self.next_poll:
+            self.next_poll = now + POLL_INTERVAL_S
+            if ready and self.session:
+                try:
+                    slots = Console(cfg).slots()
+                    save_slot_map(slots, self.session.links)
+                    if cfg["auto_update_weights"] and self.weights_moved(slots):
+                        self.sync()
+                except SyncError as e:
+                    log("poll: %s" % e)  # the full sync reports lasting trouble
+
+    # work
+
+    def weights_moved(self, slots):
+        """Whether a loaded spool changed enough, or changed a little and then settled."""
+        moved, seen = False, {}
+        for s in slots:
+            net, sent = to_int(s["net"]), self.sent.get(s["spool_id"])
+            if net is None or sent is None:
+                continue
+            seen[s["spool_id"]] = net = max(0, net)
+            moved |= abs(net - sent) >= MIN_CHANGE_G or (net != sent and self.seen.get(s["spool_id"]) == net)
+        self.seen = seen
+        return moved
+
+    def sync(self, asked=False, write=False, msg="", reset=False):
+        now = time.monotonic()
+        self.next_poll = now + POLL_INTERVAL_S
+        try:
+            cfg = settings()
+            session = SyncSession(cfg)
+            session.refresh()
+            self.session, self.spools = session, session.spools
+            if write or cfg["auto_update_weights"]:
+                session.update_weights()
+            save_slot_map(session.slots, session.links)
+            nets = {s["spool_id"]: session.spools[s["spool_id"]]["net"] for s in session.slots
+                    if s["spool_id"] in session.links and s["spool_id"] in session.spools}
+            # Capped at the spool's full weight, like what was sent, or a spool
+            # heavier than its label would look changed on every quick look.
+            self.sent = {k: v for k, v in nets.items() if v is not None and v < session.spools[k]["total"]}
+            self.failures, self.next_sync = 0, now + UPDATE_INTERVAL_S
+            linked = sum(r["linked"] for r in session.rows)
+            self.status = {"bad": False, "status": "Last synced %s. %d of %d opened spools linked.%s" % (
+                time.strftime("%H:%M"), linked, len(session.rows),
+                "" if cfg["auto_update_weights"] else " Background updates are off.")}
+            post({**self.status, "rows": session.rows, "reset": reset, **({"msg": msg} if asked else {})})
+        except Exception as e:  # noqa: BLE001 - shown in the tab instead
+            log("sync: %r" % e)
+            self.failures, self.next_sync = self.failures + 1, now + RETRY_INTERVAL_S
+            self.status = {"bad": True, "status": "Sync failed at %s: %s" % (time.strftime("%H:%M"), e)}
+            post({**self.status, **({"msg": msg} if asked else {})})
+            if self.failures == 3 and not asked:
+                notify("Weights are not syncing. %s" % e, True)
 
 
 if orca is not None:
 
     class SpoolEaseSync(orca.script.ScriptPluginCapabilityBase):
+        """Keeps this name and type because OrcaSlicer files the settings under them."""
+
         worker = None
-        commands = None
 
         def get_name(self):
             return "SpoolEase sync"
@@ -861,43 +996,29 @@ if orca is not None:
         def on_unload(self):
             if self.worker:
                 self.worker.stop()
-            self.on_cancelled()
-
-        def on_cancelled(self):
-            if self.commands is not None:
-                self.commands.put(None)
 
         def execute(self):
-            commands = self.commands = queue.Queue()
-            window = orca.host.ui.create_window(PAGE, "SpoolEase sync", 980, 640,
-                                                on_message=commands.put, on_close=lambda: commands.put(None))
-            session = None
-            try:
-                while True:
-                    cmd = commands.get()
-                    if cmd is None:
-                        break
-                    if isinstance(cmd, str):
-                        cmd = json.loads(cmd)
-                    msg = ""
-                    try:
-                        with _sync_lock:
-                            if cmd.get("do") == "apply" and session:
-                                try:
-                                    msg = session.apply(set(cmd.get("spools") or [])) + \
-                                        " Press refresh in Filament Manager to see it."
-                                except SyncError as e:
-                                    msg = "Stopped: %s" % e
-                            else:
-                                session = SyncSession(settings())
-                            window.post({"rows": session.refresh(), "msg": msg})
-                    except SyncError as e:
-                        window.post({"msg": (msg + "\n" if msg else "") + str(e)})
-            finally:
-                self.commands = None
-                if window.is_open():
-                    window.close()
-            return orca.ExecutionResult.success("SpoolEase sync closed")
+            _jobs.put(("sync", None))
+            return orca.ExecutionResult.success("Syncing weights. See the SpoolEase tab.")
+
+    class SpoolEasePage(orca.pages.PagesPluginCapabilityBase):
+        def get_name(self):
+            return "SpoolEase"
+
+        def on_load(self):
+            global _page
+            _page = self
+
+        def on_unload(self):
+            global _page
+            _page = None
+
+        def get_ui(self):
+            return PAGE
+
+        def on_message(self, message):  # on the UI thread, so only pass it on
+            if isinstance(message, dict) and message.get("do") in ("show", "sync", "apply"):
+                _jobs.put((message["do"], message.get("picks") or []))
 
     class SpoolEaseCheck(orca.slicing.SlicingPipelineCapabilityBase):
         def get_name(self):
@@ -909,7 +1030,7 @@ if orca is not None:
                 try:
                     need = parse_gcode(path)
                     if need:
-                        _checks.put(need)
+                        _jobs.put(("check", need))
                 except Exception as e:  # noqa: BLE001 - a check must never fail a slice
                     log("slice: %r" % e)
             return orca.ExecutionResult.success()
@@ -918,5 +1039,6 @@ if orca is not None:
     class SpoolEasePlugin(orca.base):
         def register_capabilities(self):
             orca.request_permissions(network=["https://api.bambulab.com"], threading=True)
+            orca.register_capability(SpoolEasePage)
             orca.register_capability(SpoolEaseSync)
             orca.register_capability(SpoolEaseCheck)

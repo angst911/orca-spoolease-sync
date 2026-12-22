@@ -6,8 +6,8 @@ ARGS = [a for a in sys.argv[1:] if os.path.isfile(a)]
 sys.argv = sys.argv[:1]
 
 
-def line(id, tag="", typ="PLA", sub="Plus 2.0", name="Black", color="000000FF", brand="Sunlu", core="179", gross="469", fid="GFSNL04"):
-    return ",".join([id, tag, typ, sub, name, color, "", brand, "1000", core, "", gross, fid, "1", "", "n", "", "", "n", "", "", "", "", "1", ""])
+def line(id, tag="", typ="PLA", sub="Plus 2.0", name="Black", color="000000FF", brand="Sunlu", core="179", gross="469", fid="GFSNL04", used="", new=""):
+    return ",".join([id, tag, typ, sub, name, color, "", brand, "1000", core, new, gross, fid, "1", "", "n", "", used, "n", "", "", "", "", "1", ""])
 
 
 def dump(db, old="", ver="1.1.0"):
@@ -38,6 +38,9 @@ class FakeConsole:
     def slots(self): return self.sl
 
 
+def apply(s, *ids): return s.apply([(r["spool"], r["action"]) for r in s.rows if r["spool"] in ids])
+
+
 def session(raw, cloud, store):
     return m.SyncSession({}, FakeConsole(raw), cloud, lambda: dict(store), lambda l: (store.clear(), store.update(l)))
 
@@ -53,22 +56,32 @@ class Parse(unittest.TestCase):
             with self.assertRaises(m.SyncError): m.parse_store(raw)
 
 
+class Weights(unittest.TestCase):
+    def net(self, **k): return m.parse_store(dump(line("3", **k)))["3"]["net"]
+    def test_counts_filament_used_since_weighing(self):
+        self.assertEqual([self.net(used="8.3"), self.net(used="999"), self.net(core="", new="1179")], [282, 0, 290])
+        self.assertIsNone(self.net(core=""))
+    def test_loaded_spools_use_live_weight(self):
+        s = m.use_live_weights(m.parse_store(dump(line("3"))), [{"spool_id": "3", "net": 275.7}, {"spool_id": "99", "net": 1}])
+        self.assertEqual(s["3"]["net"], 276)
+
+
 class Sync(unittest.TestCase):
     def test_create_then_update_never_duplicates(self):
         for keep in (True, False):
             cloud, store = FakeCloud(keep_note=keep), {}
-            s = session(dump(line("3")), cloud, store); s.refresh(); s.apply({"3"})
+            s = session(dump(line("3")), cloud, store); s.refresh(); apply(s, "3")
             s = session(dump(line("3", gross="400")), cloud, store); rows = s.refresh()
-            self.assertEqual(rows[0]["action"], "update"); s.apply({"3"})
+            self.assertEqual(rows[0]["action"], "update"); apply(s, "3")
             self.assertEqual(len(cloud.s), 1); self.assertEqual(cloud.s[0]["netWeight"], 221)
     def test_lost_links_recovered_from_note(self):
         cloud, store = FakeCloud(), {}
-        s = session(dump(line("3")), cloud, store); s.refresh(); s.apply({"3"}); store.clear()
+        s = session(dump(line("3")), cloud, store); s.refresh(); apply(s, "3"); store.clear()
         self.assertEqual(session(dump(line("3")), cloud, store).refresh()[0]["why"], "Up to date")
     def test_links_existing_with_orca_id(self):
         cloud = FakeCloud([{"id": 7, "filamentId": "OFHmPYRy", "color": "#000000", "netWeight": 1000, "totalNetWeight": 1000}])
         s = session(dump(line("3")), cloud, {}); r = s.refresh()[0]
-        self.assertEqual((r["action"], r["tick"]), ("link", True)); s.apply({"3"})
+        self.assertEqual((r["action"], r["tick"]), ("link", True)); apply(s, "3")
         self.assertEqual(cloud.calls, [("weight", 7, 290)])
     def test_ambiguous_is_not_ticked(self):
         cloud = FakeCloud([{"id": 7, "filamentId": "GFSNL04", "color": "#000000", "netWeight": 1000, "totalNetWeight": 1000}])
@@ -79,7 +92,7 @@ class Sync(unittest.TestCase):
         self.assertEqual([(r["spool"], r["tick"]) for r in rows], [("3", False)])
     def test_fills_missing_full_weight(self):
         cloud = FakeCloud([{"id": 7, "filamentId": "GFSNL04", "color": "#000000"}])
-        s = session(dump(line("3")), cloud, {"3": "7"}); self.assertEqual(s.refresh()[0]["action"], "update"); s.apply({"3"})
+        s = session(dump(line("3")), cloud, {"3": "7"}); self.assertEqual(s.refresh()[0]["action"], "update"); apply(s, "3")
         self.assertEqual(cloud.calls, [("weight", 7, 290, 1000)]); self.assertEqual(s.refresh()[0]["why"], "Up to date")
     def test_look_alikes(self):
         red = line("4", name="Cherry Red", color="FF0000FF")
@@ -88,27 +101,57 @@ class Sync(unittest.TestCase):
             cloud, store = FakeCloud([dict(old, id=7)]), {}
             s = session(dump(red), cloud, store); r = s.refresh()[0]
             self.assertEqual((r["action"], r["tick"]), ("create", False)); self.assertIn("no weight", r["why"])
-            s.apply({"4"}); self.assertIn("Possible duplicate", s.refresh()[0]["why"])
+            apply(s, "4"); self.assertIn("Possible duplicate", s.refresh()[0]["why"])
         cloud = FakeCloud([{"id": 7, "filamentId": "GFSNL04", "color": "#0000FF", "displayName": "SUNLU Blue"}])
         self.assertTrue(session(dump(red), cloud, {}).refresh()[0]["tick"])
     def test_partial_failure_keeps_links(self):
         raw, store = dump(line("3") + "\n" + line("4", color="FF0000FF")), {}
         cloud = FakeCloud(fail_at=1); s = session(raw, cloud, store); s.refresh()
-        with self.assertRaises(m.SyncError): s.apply({"3", "4"})
+        with self.assertRaises(m.SyncError): apply(s, "3", "4")
         self.assertEqual(list(store), ["3"]); cloud.fail_at = None
-        s = session(raw, cloud, store); s.refresh(); s.apply({"3", "4"}); self.assertEqual(len(cloud.s), 2)
-    def test_background_only_touches_linked(self):
-        cloud = FakeCloud([{"id": 7, "netWeight": 290, "totalNetWeight": 1000}, {"id": 8, "netWeight": 1}])
-        old = m.Console, m.Cloud, m._storage
-        with tempfile.TemporaryDirectory() as d:
-            m._storage = d; m.save_links({"3": "7"})
-            m.Cloud = lambda: cloud
-            try:
-                m.Console = lambda c: FakeConsole(dump(line("3", gross="466") + "\n" + line("4"))); m.update_linked_weights({})
-                self.assertEqual(cloud.calls, [])
-                m.Console = lambda c: FakeConsole(dump(line("3", gross="400") + "\n" + line("4"))); m.update_linked_weights({})
-                self.assertEqual(cloud.calls, [("weight", 7, 221)])
-            finally: m.Console, m.Cloud, m._storage = old
+        s = session(raw, cloud, store); s.refresh(); apply(s, "3", "4"); self.assertEqual(len(cloud.s), 2)
+    def test_stale_pick_is_skipped(self):
+        cloud = FakeCloud(); s = session(dump(line("3")), cloud, {}); s.refresh(); s.apply([["3", "update"]])
+        self.assertEqual(cloud.calls, [])
+    def test_flags_link_to_other_filament(self):
+        cloud = FakeCloud([{"id": 7, "filamentId": "GFG00", "color": "#000000", "netWeight": 1, "totalNetWeight": 1000}])
+        self.assertIn("different filament ID", session(dump(line("3")), cloud, {"3": "7"}).refresh()[0]["why"])
+
+
+class Background(unittest.TestCase):
+    """The worker, driven by hand against a stand-in console and cloud."""
+    def setUp(self):
+        self.old = m.Console, m.Cloud, m._storage, m.settings, m.notify, m._page
+        self.dir = tempfile.TemporaryDirectory(); m._storage = self.dir.name; m.save_links({"3": "7"})
+        self.cloud = FakeCloud([{"id": 7, "netWeight": 290, "totalNetWeight": 1000}, {"id": 8, "netWeight": 1}])
+        self.con = FakeConsole(dump(line("3") + "\n" + line("4")), [{"spool_id": "3", "label": "A1", "type": "PLA", "net": 290.0, "printer": "P", "unit": "0", "slot": "0"}])
+        self.cfg = {**m.DEFAULTS, "console_url": "https://x", "api_token": "t"}
+        self.posts, self.notes = [], []
+        m.Console, m.Cloud, m.settings = (lambda c: self.con), (lambda: self.cloud), (lambda: self.cfg)
+        m.notify = lambda t, i: self.notes.append(t); m._page = types.SimpleNamespace(post_message=self.posts.append)
+        self.w = m.Worker()
+    def tearDown(self):
+        m.Console, m.Cloud, m._storage, m.settings, m.notify, m._page = self.old; self.dir.cleanup()
+    def poll(self, net):
+        self.con.sl[0]["net"] = net; self.w.next_poll = 0; self.w.next_sync = 1e12; self.w.do_tick(None)
+        return self.cloud.s[0]["netWeight"]
+    def test_print_is_followed_and_settles(self):
+        self.w.sync(); self.assertEqual(self.cloud.calls, [])
+        self.assertEqual([self.poll(n) for n in (287.0, 284.6, 283.0, 283.0, 283.0)], [290, 285, 285, 283, 283])
+        self.assertEqual(len(self.cloud.s), 2); self.assertEqual(self.cloud.s[1]["netWeight"], 1)
+        with open(os.path.join(m._storage, "slots.json")) as fh: d = json.load(fh)
+        self.assertEqual((d["printers"], d["linked"]), ({"P": {"0:0": {"library_id": "7", "net": 283}}}, ["7"]))
+    def test_switched_off_only_syncs_when_asked(self):
+        self.cfg["auto_update_weights"] = False; self.con.sl[0]["net"] = 200.0
+        self.w.next_poll = self.w.next_sync = 0; self.w.do_tick(None); self.w.do_show(None)
+        self.assertEqual(self.cloud.calls, []); self.w.do_sync(None); self.assertEqual(self.cloud.s[0]["netWeight"], 200)
+    def test_tab_flow_and_failure(self):
+        self.w.do_show(None); self.assertEqual(self.posts[-1]["msg"], ""); self.assertIn("1 of 2 opened", self.posts[-1]["status"])
+        self.w.do_apply([["4", "create"]]); self.assertIn("Added 1", self.posts[-1]["msg"]); self.assertEqual(len(self.cloud.s), 3)
+        def down(): raise m.SyncError("console down")
+        self.con.slots = down
+        for _ in range(4): self.w.sync()
+        self.assertTrue(self.posts[-1]["bad"]); self.assertEqual(len(self.notes), 1)
 
 
 class Check(unittest.TestCase):
@@ -130,7 +173,7 @@ class Glue(unittest.TestCase):
             def get_config(self): return "{}"
         ns = types.SimpleNamespace
         fake = types.ModuleType("orca")
-        fake.script, fake.slicing = ns(ScriptPluginCapabilityBase=B), ns(SlicingPipelineCapabilityBase=B)
+        fake.script, fake.slicing, fake.pages = ns(ScriptPluginCapabilityBase=B), ns(SlicingPipelineCapabilityBase=B), ns(PagesPluginCapabilityBase=B)
         fake.base, fake.plugin = object, lambda c: c
         fake.request_permissions = lambda **k: perms.update(k)
         fake.register_capability, fake.ExecutionResult = reg.append, ns(success=lambda *a: "ok")
@@ -139,8 +182,10 @@ class Glue(unittest.TestCase):
             import importlib.util
             sp = importlib.util.spec_from_file_location("as_plugin", m.__file__); p = importlib.util.module_from_spec(sp); sp.loader.exec_module(p)
             p.SpoolEasePlugin().register_capabilities()
-            self.assertEqual([c().get_name() for c in reg], ["SpoolEase sync", "SpoolEase check"])
+            self.assertEqual([c().get_name() for c in reg], ["SpoolEase", "SpoolEase sync", "SpoolEase check"])
             self.assertEqual(p.SpoolEaseCheck().execute(ns(gcode_path="nope")), "ok")
+            p.SpoolEasePage().on_message({"do": "apply", "picks": [["3", "update"]]}); p.SpoolEasePage().on_message({"do": "stop"})
+            self.assertEqual((p._jobs.get_nowait(), p._jobs.empty()), (("apply", [["3", "update"]]), True))
             self.assertNotIn("__DEFAULTS__", p.SpoolEaseSync().get_config_ui())
         finally: del sys.modules["orca"]
 

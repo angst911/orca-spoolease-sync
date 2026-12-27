@@ -6,7 +6,7 @@
 # name = "SpoolEase Sync"
 # description = "Copies opened spools and their remaining weight from a SpoolEase console into the Bambu cloud library shown by Bambu Filament Manager, and checks after slicing that the loaded spools hold enough filament."
 # author = "Local"
-# version = "0.3.1"
+# version = "0.4.3"
 # ///
 """SpoolEase -> Bambu Filament Manager.
 
@@ -49,7 +49,7 @@ try:
 except ImportError:  # offline tests
     orca = None
 
-VERSION = "0.3.1"
+VERSION = "0.4.3"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULTS = {
     "console_url": "",
@@ -637,11 +637,24 @@ def load_links():
         raise SyncError("links.json is damaged; fix or remove it: %s" % path) from e
 
 
+def write_json(name, data, **options):
+    """Replace a file in one go. A second OrcaSlicer window runs this plugin too,
+    so each uses its own temporary file and waits out a clash."""
+    path = os.path.join(storage_dir(), name)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, **options)
+    for attempt in range(5):
+        try:
+            return os.replace(tmp, path)
+        except PermissionError:  # open in the other window
+            if attempt == 4:
+                raise
+            time.sleep(0.1)
+
+
 def save_links(links):
-    path = os.path.join(storage_dir(), "links.json")
-    with open(path + ".tmp", "w", encoding="utf-8") as fh:
-        json.dump(links, fh, indent=1)
-    os.replace(path + ".tmp", path)
+    write_json("links.json", links, indent=1)
 
 
 def save_slot_map(slots, links, spools):
@@ -652,10 +665,7 @@ def save_slot_map(slots, links, spools):
         printers.setdefault(s["printer"], {})["%s:%s" % (s["unit"], s["slot"])] = {
             "library_id": links.get(s["spool_id"]), "net": to_int(s["net"]),
             "filament_id": spools.get(s["spool_id"], {}).get("filament_id", "")}
-    path = os.path.join(storage_dir(), "slots.json")
-    with open(path + ".tmp", "w", encoding="utf-8") as fh:
-        json.dump({"time": time.time(), "printers": printers, "linked": sorted(links.values())}, fh)
-    os.replace(path + ".tmp", path)
+    write_json("slots.json", {"time": time.time(), "printers": printers, "linked": sorted(links.values())})
 
 
 # ----------------------------------------------------------------- slice check

@@ -155,6 +155,16 @@ class Background(unittest.TestCase):
         self.assertEqual(len(self.cloud.s), 2); self.assertEqual(self.cloud.s[1]["netWeight"], 1)
         with open(os.path.join(m._storage, "slots.json")) as fh: d = json.load(fh)
         self.assertEqual((d["printers"], d["linked"]), ({"P": {"0:0": {"library_id": "7", "net": 283, "filament_id": "GFSNL04"}}}, ["7"]))
+    def test_two_windows_share_the_files(self):
+        real, left = os.replace, [2]
+        def busy(a, b):
+            left[0] -= 1
+            if left[0] >= 0: raise PermissionError(13, "in use")
+            real(a, b)
+        m.os.replace = busy
+        try: m.save_links({"3": "8"})
+        finally: m.os.replace = real
+        self.assertEqual((m.load_links(), os.listdir(m._storage)), ({"3": "8"}, ["links.json"]))
     def test_switched_off_only_syncs_when_asked(self):
         self.cfg["auto_update_weights"] = False; self.con.sl[0]["net"] = 200.0
         self.w.next_poll = self.w.next_sync = 0; self.w.do_tick(None); self.w.do_show(None)

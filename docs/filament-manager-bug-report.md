@@ -1,5 +1,7 @@
 # AMS slots without RFID never match library spools on OrcaSlicer 2.5.4 (OF… vs GF… filament IDs)
 
+**Fixed in Bambu Filament Manager 0.3.2.** Kept for reference.
+
 **Versions:** Bambu Filament Manager 0.3.0 (plugin header), OrcaSlicer 2.5.4, Windows 11, Bambu X2D
 with AMS 2 Pro and AMS HT
 

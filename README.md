@@ -45,7 +45,7 @@ When several spools look the same, the tab suggests the closest weights and lets
 
 - OrcaSlicer 2.5. Used with 2.5.4 on Windows; other systems are untested.
 - The Open Bambu Networking plugin, signed in to your Bambu account
-- The Bambu Filament Manager plugin, to see the library
+- The Bambu Filament Manager plugin, to see the library. Use 0.3.2 or later.
 - A SpoolEase console reachable over HTTPS. The console's own certificate is self-signed, so either put
   it behind a reverse proxy with a trusted certificate, or turn on
   [*Accept any certificate from SpoolEase*](#self-signed-certificates).
@@ -66,7 +66,7 @@ When several spools look the same, the tab suggests the closest weights and lets
 7. For the filament check, select *SpoolEase check* under Process settings > Others > Slicing
    Pipeline Plugin.
 
-If AMS slots without a Bambu RFID tag don't match your library, see
+If you own several spools of the same filament and color, see
 [the Filament Manager patch](#optional-filament-manager-patch).
 
 **Update:** install the new file the same way. If OrcaSlicer reports "Access is denied", try again.
@@ -122,24 +122,28 @@ plugin off.
 
 ### Do you need it?
 
-You need it if Bambu Filament Manager 0.3.0 on OrcaSlicer 2.5.4 does this for spools **without a
-readable Bambu RFID tag**, such as third-party filament:
+Only if you load spools **without a readable Bambu RFID tag** and own **several of the same filament and
+color**. Filament Manager 0.3.2 matches such slots by filament and color, so between look-alikes it can
+only guess. The slot then says "1 of 3 alike" and may show the wrong spool's weight, and its check after
+slicing uses that weight too.
 
-- the slot isn't matched to a library spool, even though the same filament and color is there
-- the slot shows only "PLA" instead of the product name
-- the slot says "remaining unknown"
+Syncing the library works without the patch, and *SpoolEase check* always uses the right spool.
 
-Syncing the library works without the patch.
+If slots don't match your library at all, or show only "PLA", update Filament Manager first. Versions
+before 0.3.2 had a bug with OrcaSlicer 2.5.4's filament IDs
+([details](docs/filament-manager-bug-report.md)).
 
-### Why it happens
+### How it works
 
-OrcaSlicer 2.5.4 reports its own filament IDs for AMS slots (`OF...`), while Bambu's library uses
-Bambu's (`GF...`). Filament Manager compares them as they are, so they never match. The
-[bug report](docs/filament-manager-bug-report.md) has the details.
+SpoolEase Sync knows from the console which spool is in which slot, and writes that to `slots.json`
+every minute. The patch makes a copy of Filament Manager that reads this file:
 
-The patch makes a corrected copy that compares both in Bambu's form and shows the library weight on
-the slot. While SpoolEase Sync is running, it also uses the console's slot list, which tells apart
-spools of the same product and color.
+- A slot with a linked spool shows that spool and its current weight.
+- A slot with a spool that isn't linked shows "Not in library" instead of a guess.
+- If the file is missing or more than 15 minutes old, or the printer reports another material in the
+  slot, the copy works like the original.
+
+This only changes what is shown. The patch sends nothing to Bambu's cloud.
 
 ### Install it
 
@@ -159,7 +163,6 @@ You need [Python 3](https://www.python.org/downloads/) on your computer; it was 
    is active.
 4. Choose *Install local plugin*, pick `filament_manager_ams_match.py`, and turn it on. It is listed as
    *Bambu Filament Manager (AMS match)*.
-5. In its settings, keep *Match by colour* on; the matching depends on it.
 
 **If it says "Found 0 installed copies"** (or more than one), give the path yourself. This is also
 needed on macOS and Linux. The installed file is under `orca_plugins` in OrcaSlicer's data folder:
@@ -169,11 +172,12 @@ python patch_filament_manager.py "path/to/the/installed/plugin.py"
 ```
 
 **If it says the plugin is laid out differently,** your version isn't supported and nothing is written.
+The patch is made for 0.3.2.
 
 ### Update or undo it
 
-The copy does not update itself. After a Filament Manager update, first check whether the original now
-matches your slots. If it doesn't, run the script again and install the new copy.
+The copy does not update itself. After a Filament Manager update, run the script again and install the
+new copy.
 
 To undo it, turn the copy off or remove it, and turn the original back on. The original is never
 changed.

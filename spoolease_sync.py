@@ -6,7 +6,7 @@
 # name = "SpoolEase Sync"
 # description = "Copies opened spools and their remaining weight from a SpoolEase console into the Bambu cloud library shown by Bambu Filament Manager, and checks after slicing that the loaded spools hold enough filament."
 # author = "Local"
-# version = "0.4.3"
+# version = "0.7.3"
 # ///
 """SpoolEase -> Bambu Filament Manager.
 
@@ -27,11 +27,14 @@ ids name a product, not a spool (two gray PLA Basic spools share one), so they
 only serve to find and to double-check matches.
 
 The console is only read (GET). Cloud spools are never deleted.
+The printer is only contacted when "Set K on printer" is pressed. It
+is asked for its state and K profiles, and told which K profile a slot uses.
 The Bambu login is the one Open Bambu Networking keeps in obn.auth.json, the
 same source Bambu Filament Manager uses. It is only sent to Bambu's API host.
 """
 
 import csv
+import glob
 import http.client
 import io
 import json
@@ -49,7 +52,7 @@ try:
 except ImportError:  # offline tests
     orca = None
 
-VERSION = "0.4.3"
+VERSION = "0.7.3"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULTS = {
     "console_url": "",
@@ -58,6 +61,10 @@ DEFAULTS = {
     "auto_update_weights": True,
     "notify_when_ok": True,
     "near_limit_g": 20,
+    "k_preview": False,
+    "k_popup": True,
+    "printer_ip": "",
+    "printer_code": "",
 }
 UPDATE_INTERVAL_S = 600  # full comparison with the library
 POLL_INTERVAL_S = 60     # quick look at the loaded spools
@@ -310,9 +317,27 @@ def parse_store(raw):
             "id": row[0], "type": row[2].strip(), "subtype": row[3].strip(), "color_name": row[4].strip(),
             "color": norm_hex(row[5].split(";")[0]), "brand": row[7].strip(), "total": total or 1000,
             "opened": gross is not None, "net": net, "filament_id": canon_id(row[12]),
-            "count": to_int(row[23]) or 1,
+            "count": to_int(row[23]) or 1, "k": spool_k(files, row[0]),
         }
     return spools
+
+
+def spool_k(files, spool_id):
+    """K profiles saved on a spool: {(printer, nozzle number, nozzle id): {"name", "k"}}."""
+    out = {}
+    for path, raw in files.items():
+        if not re.fullmatch(r"/store/SPOOLS\.EXT/\d+/%s\.JSN" % spool_id, path):
+            continue
+        try:
+            for dev, p in json.loads(raw)["k_info"]["printers"].items():
+                for ext, e in p["extruders"].items():
+                    for dia, d in e["diameters"].items():
+                        for nozzle, k in d["nozzles"].items():
+                            out[dev, int(ext), nozzle or "HS00-" + dia] = {
+                                "name": str(k.get("name") or ""), "k": to_float(k.get("k_value"))}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue  # most spools have none
+    return out
 
 
 def spool_name(s):
@@ -657,6 +682,31 @@ def save_links(links):
     write_json("links.json", links, indent=1)
 
 
+def console_host(cfg):
+    try:
+        return urllib.parse.urlsplit(str(cfg["console_url"]).strip()).hostname or ""
+    except ValueError:
+        return ""
+
+
+def hosts_in_use(cfg):
+    hosts = [console_host(cfg)] if cfg["api_token"] else []
+    if cfg["k_preview"] and cfg["printer_code"]:
+        hosts.append(cfg["printer_ip"].strip())
+    return [h for h in hosts if h]
+
+
+def hosts_at_load():
+    """The addresses saved by an earlier run, as URLs. OrcaSlicer forgets permissions at every
+    install, and the settings cannot be read yet when it asks for them again."""
+    key = os.path.splitext(os.path.basename(HERE))[0]
+    try:
+        with open(os.path.join(data_dir(), "orca_plugins", "plugin_data", key, "hosts.json"), encoding="utf-8") as fh:
+            return ["https://%s" % ("[%s]" % h if ":" in h else h) for h in json.load(fh) if isinstance(h, str) and h]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
 def save_slot_map(slots, links, spools):
     """For the patched Filament Manager: which library entry sits in which slot.
     See patch_filament_manager.py."""
@@ -693,6 +743,25 @@ def parse_gcode(path):
 
     ids, colors, types = items("filament_ids"), items("filament_colour"), items("filament_type")
     names = items("filament_settings_id")
+
+    def numbers(k):
+        return [x.strip().strip('"') for x in vals.get(k, "").split(",")]
+
+    sides, physical = numbers("filament_map"), numbers("physical_extruder_map")
+    sizes, flows = numbers("nozzle_diameter"), numbers("nozzle_volume_type")
+
+    def nozzle(i):
+        """(printer's nozzle number, nozzle id) this filament was sliced for, or None."""
+        side = to_int(at(sides, i))
+        if len(sizes) == 1:
+            side = 1
+        if not side or not 1 <= side <= len(sizes):
+            return None
+        number = to_int(at(physical, side - 1))
+        if number is None and len(sizes) > 1:
+            return None
+        return [number or 0, "H%s00-%s" % ("H" if "high" in at(flows, side - 1).lower() else "S", sizes[side - 1])]
+
     need = {}
     for i, g in enumerate(vals.get("filament used [g]", "").split(",")):
         try:
@@ -702,8 +771,12 @@ def parse_gcode(path):
         if grams <= 0:
             continue
         f = {"id": canon_id(at(ids, i)), "color": norm_hex(at(colors, i)), "type": at(types, i),
-             "name": at(names, i).split(" @")[0] or at(types, i) or "Filament %d" % (i + 1), "grams": 0.0}
-        need.setdefault((f["id"], f["color"], f["type"]), f)["grams"] += grams
+             "name": at(names, i).split(" @")[0] or at(types, i) or "Filament %d" % (i + 1), "grams": 0.0,
+             "nozzles": []}
+        f = need.setdefault((f["id"], f["color"], f["type"]), f)
+        f["grams"] += grams
+        if nozzle(i) not in f["nozzles"]:
+            f["nozzles"].append(nozzle(i))
     return list(need.values())
 
 
@@ -774,12 +847,471 @@ def check_message(rows):
     return "; ".join(parts) or "enough filament loaded for this plate"
 
 
+# ------------------------------------------------------------------- K preview
+#
+# With a filament track switch a slot can feed either nozzle, and it holds one K
+# profile at a time. Which nozzle it feeds is only decided by the slice, so the
+# profile is worked out from there. This only reports; set_k() below sends it.
+
+LOG_LINE_RE = re.compile(rb"dev_id=([0-9A-Za-z_\-]+), .*?playload=(\{.*\})\s*$")
+LOG_CHUNK = 4 * 1024 * 1024
+LOG_LIMIT = 400 * 1024 * 1024
+STEP_HINT = ("The process preset you slice with needs SpoolEase check selected, under Others > Slicing Pipeline Plugin. "
+             "Save the preset to keep it.")
+BUSY_STATES = ("PREPARE", "RUNNING", "PAUSE", "SLICING")
+
+
+def lines_back(paths, needles, limit=LOG_LIMIT):
+    """Log lines holding one of the needles, newest first."""
+    for path in paths:
+        try:
+            with open(path, "rb") as fh:
+                pos, rest = fh.seek(0, os.SEEK_END), b""
+                while pos > 0 and limit > 0:
+                    size = min(LOG_CHUNK, pos)
+                    pos, limit = pos - size, limit - size
+                    fh.seek(pos)
+                    lines = (fh.read(size) + rest).split(b"\n")
+                    rest = lines.pop(0) if pos else b""
+                    for line in reversed(lines):
+                        if any(n in line for n in needles):
+                            yield line
+        except OSError:
+            continue
+
+
+def read_printer(log_dir, dev, wanted):
+    """The K profiles of a printer, the one each wanted (unit, slot) holds, and
+    whether it is printing, from the status messages OrcaSlicer logs."""
+    paths = sorted(glob.glob(os.path.join(log_dir, "debug_*.log*")), key=os.path.getmtime, reverse=True)
+    if not paths or time.time() - os.path.getmtime(paths[0]) > 600:
+        raise SyncError("OrcaSlicer is not logging printer messages. Set Preferences > Log Level to debug and connect the printer.")
+
+    def messages(*needles):
+        for line in lines_back(paths, needles):
+            m = LOG_LINE_RE.search(line)
+            if m and m.group(1).decode() == dev:
+                try:
+                    msg = json.loads(m.group(2)).get("print")
+                except ValueError:
+                    continue
+                if isinstance(msg, dict):
+                    yield msg
+
+    held, wanted = {}, set(wanted)
+    for msg in messages(b'"cali_idx"'):
+        for unit in (msg.get("ams") or {}).get("ams") or []:
+            for tray in unit.get("tray") or []:
+                key = str(unit.get("id")), str(tray.get("id"))
+                if key in wanted and "cali_idx" in tray:
+                    held.setdefault(key, to_int(tray["cali_idx"]))
+        if wanted <= set(held):
+            break
+    state = next((m["gcode_state"] for m in messages(b'"gcode_state"') if m.get("gcode_state")), "")
+
+    # A reply covers one nozzle size, or all of them when it names none.
+    profiles, sizes = {}, set()
+    for msg in messages(b'"extrusion_cali_get"'):
+        size = str(msg.get("nozzle_diameter") or "")
+        if msg.get("command") != "extrusion_cali_get" or size in sizes or not isinstance(msg.get("filaments"), list):
+            continue
+        for p in read_profiles(msg):
+            if p["nozzle"][1].rpartition("-")[2] not in sizes:
+                profiles.setdefault(p["index"], p)
+        sizes.add(size)
+        if not size:
+            break
+    if not sizes:
+        raise SyncError("The printer's K profiles are not in OrcaSlicer's log yet. Open an AMS slot's settings once, then slice again.")
+    return {"held": held, "profiles": list(profiles.values()), "busy": state in BUSY_STATES}
+
+
+def read_profiles(msg):
+    return [{"index": to_int(x.get("cali_idx")), "filament_id": canon_id(x.get("filament_id")),
+             "nozzle": [to_int(x.get("extruder_id")) or 0, str(x.get("nozzle_id") or "")],
+             "name": str(x.get("name") or ""), "k": to_float(x.get("k_value"))} for x in msg["filaments"]]
+
+
+def find_profile(saved, choices):
+    """The printer's profile for a K saved on a spool. Not by its number: the
+    printer gives the number of a deleted profile to the next new one."""
+    def plain(name):
+        return re.sub(r"[\W_]+", "", name).lower()
+
+    for same in (lambda p: p["name"] == saved["name"], lambda p: plain(p["name"]) == plain(saved["name"]),
+                 lambda p: abs(p["k"] - saved["k"]) < 0.0005):
+        found = [p for p in choices if same(p)]
+        if found:
+            return found[0] if len(found) == 1 else None
+    return None
+
+
+def plan_k(rows, spools, dev, printer):
+    """What each slot that fits the sliced filaments holds now and should hold."""
+    by_index = {p["index"]: p for p in printer["profiles"]}
+    uses = {}
+    for r in rows:
+        for s in r["fits"]:
+            if s.get("printer") == dev:
+                use = uses.setdefault((s["unit"], s["slot"]), (s, []))[1]
+                use += [n for n in r["nozzles"] if n not in use]
+    out = []
+    for key, (s, nozzles) in sorted(uses.items(), key=lambda x: x[1][0]["label"]):
+        spool, now = spools.get(s["spool_id"], {}), printer["held"].get(key)
+        row = {"slot": s["label"], "spool": s["spool_id"], "name": spool_name(spool) if spool else "", "now": now,
+               "now_text": describe_k(by_index.get(now), now), "nozzle": "", "want": None, "want_text": "", "change": False,
+               "dev": dev, "unit": s["unit"], "tray": s["slot"], "filament_id": spool.get("filament_id")}
+        out.append(row)
+        if None in nozzles or not nozzles:
+            row["why"] = "The slice does not say which nozzle it uses"
+            continue
+        row["nozzle"] = ", ".join("%d (%s)" % tuple(n) for n in nozzles)
+        if len(nozzles) > 1:
+            row["why"] = "Used by both nozzles, but a slot holds only one K"
+            continue
+        if now is None:
+            row["why"] = "The printer has not reported this slot's K"
+            continue
+        nozzle = nozzles[0]
+        fits = [p for p in printer["profiles"] if p["nozzle"] == nozzle and p["filament_id"] == spool.get("filament_id")]
+        saved = spool.get("k", {}).get((dev, *nozzle))
+        match = find_profile(saved, fits) if saved else None
+        if match:
+            want, row["why"] = match["index"], "Saved in SpoolEase"
+        else:
+            row["why"] = "SpoolEase's K profile is not on the printer" if saved else "No K saved in SpoolEase for this nozzle"
+            keep = any(p["index"] == now for p in fits)  # perhaps picked by hand
+            want = now if keep else -1
+            if now not in (want, -1):
+                row["why"] += "; the slot holds another filament's or nozzle's K"
+        row.update(want=want, want_text=describe_k(by_index.get(want), want), change=want != now, nozzle_key=nozzle,
+                   size=nozzle[1].rpartition("-")[2], want_name=by_index[want]["name"] if want in by_index else "")
+        if row["change"] and to_int(s["unit"]) in (254, 255):
+            row.update(change=False, why=row["why"] + "; set the external spool by hand")
+    return out
+
+
+def describe_k(profile, index):
+    if profile:
+        return "%.3f %s" % (profile["k"], profile["name"])
+    return "?" if index is None else "Printer default" if index < 0 else "Unknown profile %d" % index
+
+
+# -------------------------------------------------------------------- printer
+#
+# Bambu printers speak MQTT over TLS on the local network. Only the few packet
+# types needed here are implemented.
+
+# Bambu's public certificate authorities, as shipped with OrcaSlicer. A printer's
+# certificate is signed by one of them and names its serial number.
+BAMBU_CA = """\
+-----BEGIN CERTIFICATE-----
+MIIFfzCCA2egAwIBAgIUXtzR6tRiL/RHBRXOoyFU0+XrliowDQYJKoZIhvcNAQEL
+BQAwRjELMAkGA1UEBhMCQ04xITAfBgNVBAoMGEJCTCBUZWNobm9sb2dpZXMgQ28u
+IEx0ZDEUMBIGA1UEAwwLQkJMIENBMiBSU0EwIBcNMjUwNjE3MDEzODA4WhgPMjA1
+MDA2MTcwMTM4MDhaMEYxCzAJBgNVBAYTAkNOMSEwHwYDVQQKDBhCQkwgVGVjaG5v
+bG9naWVzIENvLiBMdGQxFDASBgNVBAMMC0JCTCBDQTIgUlNBMIICIjANBgkqhkiG
+9w0BAQEFAAOCAg8AMIICCgKCAgEAo4550G4c42gTKzQqixwKT089RizIdZpyOcGA
+679rPaOdWsMqVwnYPP2FpMqXKkjFbedE+SpGloi2NKCuiPNVRbq9PHOOZwTs7YLo
+bOwf53FJuO6vRFpzFfX1tlc9zlFqJvZnYO9NgHpMysidocWcgrDN/SIDywgPB5CV
+bYg3Vvzua9fwZx9e5KT9xd5IpTqdTrWS47jQOVKLhdQCbJFIlMrblOwLBAx+fHok
+wqh6tkI6Ktuyyjw8Dysebi1ndWjKtZ2mW47r8xZ/J+z3EZqcyJMY6MRtx/zb1jBF
+uHtkjrb5Kv1DMzSKlkaNJIbvC+Mk+hI97W+SjLSRuIdC7+oJUzWaSzgu9cjXCVfm
+q8t4IL/35hP69PK95LgLectIrP96CYAT/aVMG19FrFW0QWEyfT+kzG4jkumfPbHq
+Y2nNkEN0+tjj3h4WdzrWgQEojK/lhfcRFVkts74+aZoMpQP+vmL17CKmSzXk5o/e
+K21xgxJdzMbdztfTpibiXk0abfOpN+1VR+3NYa+bROAKNyGaReEGsyW2bjcjNx51
+5Vqzj3SVxhMSp5vfF9E4A1jE99M/l9jQDM6RzkT0lMccGAd5tUSdNvDlrqtQaQiK
+v/ZsXPgXLTWfOpvaLNEgwdMgZMuhjpkwvAZyoYfeF9kyydjDh7bvrX//cz/VopAU
+lxUtQtMCAwEAAaNjMGEwHQYDVR0OBBYEFNVJgQad1sNTN0jxVkwbJ/XM1an1MB8G
+A1UdIwQYMBaAFNVJgQad1sNTN0jxVkwbJ/XM1an1MA8GA1UdEwEB/wQFMAMBAf8w
+DgYDVR0PAQH/BAQDAgEGMA0GCSqGSIb3DQEBCwUAA4ICAQBFZDKMJfp/N4gBeFHh
+MiFehaUyMS6e9mzrTfMLJLJoj6Jopa9V9jIfcCEBGZuRThqFcATV+UdFHSINpUcH
+upcCYnazTRC4dn1hnxnQ1ojQcHxdGp9xGw/YclAKD97d8bPShfBMT1to9zbMK7T5
+L8zgqg01YIOKjQk0Hcd0+0iUr6m8zQ5P8Rl3QXqAyeWgqmYQrrjTWwPsgdfHNXKX
+vDrx7/cqry5lKU802hUplKMBxelv4W8407Ytj1lfJOwvxqxxsFU5jSwcUG3zo2vk
+QtjRs8m5BKup5K1OPYkkPu7Ld89X0XpU073/dNDG11uxb1eDKrtNP6vZuZjNE2Pq
+8HCoI1EtP+ItyqtUMvHi6Z2zsmlA25broVioeUKxjlIecpQ9JR/FhDu9CWNF/nDW
+LSORNaMMzgsMSzI+HCiUhqN+qMIvVP6rzGTJzwqz/lc5Lf+ZPCnGA9WJTT4uPIhf
+ufbZmnUJ35WuWKHxovDsqBh88zQ9sZ+ei4Hi4vVzOhUgfG3aLoSQEYqRoqaboANh
+wCwzyuW2Rv54u5QSBbd6Gx1OpvsWmLPWd2/iL2kISl5wfmLGVydvSJa+rbOfuAy7
+ycVQacVDQCAnbhoVrQy7+454QsKSW3ZV6BcyRrorewCyCYgd7nyxflxHZTBEykXX
+haGNe/KFNvJBMOIuIUzknRRmiQ==
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIB8zCCAZmgAwIBAgIUe61jGQ4RzIC8k+sNuqbI/CaNqPIwCgYIKoZIzj0EAwIw
+RjELMAkGA1UEBhMCQ04xITAfBgNVBAoMGEJCTCBUZWNobm9sb2dpZXMgQ28uIEx0
+ZDEUMBIGA1UEAwwLQkJMIENBMiBFQ0MwIBcNMjUwNjE3MDEzODM1WhgPMjA1MDA2
+MTcwMTM4MzVaMEYxCzAJBgNVBAYTAkNOMSEwHwYDVQQKDBhCQkwgVGVjaG5vbG9n
+aWVzIENvLiBMdGQxFDASBgNVBAMMC0JCTCBDQTIgRUNDMFkwEwYHKoZIzj0CAQYI
+KoZIzj0DAQcDQgAEpKTF7wRSty4DXpGJzgCPwRh8ghLlxUC3qJbyEgLqTvJgbiwY
+APPHK7kVbVmerkqhHOT4QeWRlTG3dOQGLA2VpaNjMGEwHQYDVR0OBBYEFKuRpsjY
+REOyIKH7HwOE6jhGBd6NMB8GA1UdIwQYMBaAFKuRpsjYREOyIKH7HwOE6jhGBd6N
+MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0gA
+MEUCIErBiUm3VdtP3rz4kb8aLpI5p+BzL7M9vElBGWWJxpHMAiEA3r5tJWVGwuxi
+YCrB1c40KYFRFyahGrhOJZAj/YhRdnU=
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIEeTCCA2GgAwIBAgIUOq+lNIaC2xsswkFqj5JPyVBl45cwDQYJKoZIhvcNAQEL
+BQAwQjELMAkGA1UEBhMCQ04xIjAgBgNVBAoMGUJCTCBUZWNobm9sb2dpZXMgQ28u
+LCBMdGQxDzANBgNVBAMMBkJCTCBDQTAeFw0yNTA2MTcwMjAxMjdaFw0zNTA2MTUw
+MjAxMjdaMEYxCzAJBgNVBAYTAkNOMSEwHwYDVQQKDBhCQkwgVGVjaG5vbG9naWVz
+IENvLiBMdGQxFDASBgNVBAMMC0JCTCBDQTIgUlNBMIICIjANBgkqhkiG9w0BAQEF
+AAOCAg8AMIICCgKCAgEAo4550G4c42gTKzQqixwKT089RizIdZpyOcGA679rPaOd
+WsMqVwnYPP2FpMqXKkjFbedE+SpGloi2NKCuiPNVRbq9PHOOZwTs7YLobOwf53FJ
+uO6vRFpzFfX1tlc9zlFqJvZnYO9NgHpMysidocWcgrDN/SIDywgPB5CVbYg3Vvzu
+a9fwZx9e5KT9xd5IpTqdTrWS47jQOVKLhdQCbJFIlMrblOwLBAx+fHokwqh6tkI6
+Ktuyyjw8Dysebi1ndWjKtZ2mW47r8xZ/J+z3EZqcyJMY6MRtx/zb1jBFuHtkjrb5
+Kv1DMzSKlkaNJIbvC+Mk+hI97W+SjLSRuIdC7+oJUzWaSzgu9cjXCVfmq8t4IL/3
+5hP69PK95LgLectIrP96CYAT/aVMG19FrFW0QWEyfT+kzG4jkumfPbHqY2nNkEN0
++tjj3h4WdzrWgQEojK/lhfcRFVkts74+aZoMpQP+vmL17CKmSzXk5o/eK21xgxJd
+zMbdztfTpibiXk0abfOpN+1VR+3NYa+bROAKNyGaReEGsyW2bjcjNx515Vqzj3SV
+xhMSp5vfF9E4A1jE99M/l9jQDM6RzkT0lMccGAd5tUSdNvDlrqtQaQiKv/ZsXPgX
+LTWfOpvaLNEgwdMgZMuhjpkwvAZyoYfeF9kyydjDh7bvrX//cz/VopAUlxUtQtMC
+AwEAAaNjMGEwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0O
+BBYEFNVJgQad1sNTN0jxVkwbJ/XM1an1MB8GA1UdIwQYMBaAFI80QmjcZ06PxCKe
+xXxJ5avdRL4eMA0GCSqGSIb3DQEBCwUAA4IBAQAvS8tyfagaGsFf9YncA2ko/Na5
+9BVF+8TlUo+32oznwIVpS1AhSgLP6rNVekXNFKbuP5htudLQ17ZRBJI/UMVyYEDq
+IN7xv7Zj+zJwF6W6haYrjb2Vk8igw1XvNULZfvVNNKIkvJUiVqEslWrC+k74crk/
+Wv8ChVf+zqvfIN6LV3esaGRL02J3AprQGb7DDhR1EefQMScDkNpGJMUmvCmfknrl
+iK8qgvQN1SWO7JRf6fNKHsN1ZQvyP0pgLWxpT3V0/0/WttqX3cMGuJF+jVUzm/Nh
+xYhFewG8vc3KzTjnwQApMA6CW554FOJWFyOD2jn5yJLT3Vue+aYDQRp4bKMx
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIICrjCCAZagAwIBAgIUOq+lNIaC2xsswkFqj5JPyVBl45gwDQYJKoZIhvcNAQEL
+BQAwQjELMAkGA1UEBhMCQ04xIjAgBgNVBAoMGUJCTCBUZWNobm9sb2dpZXMgQ28u
+LCBMdGQxDzANBgNVBAMMBkJCTCBDQTAeFw0yNTA2MTcwMjAxNDdaFw0zNTA2MTUw
+MjAxNDdaMEYxCzAJBgNVBAYTAkNOMSEwHwYDVQQKDBhCQkwgVGVjaG5vbG9naWVz
+IENvLiBMdGQxFDASBgNVBAMMC0JCTCBDQTIgRUNDMFkwEwYHKoZIzj0CAQYIKoZI
+zj0DAQcDQgAEpKTF7wRSty4DXpGJzgCPwRh8ghLlxUC3qJbyEgLqTvJgbiwYAPPH
+K7kVbVmerkqhHOT4QeWRlTG3dOQGLA2VpaNjMGEwDwYDVR0TAQH/BAUwAwEB/zAO
+BgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFKuRpsjYREOyIKH7HwOE6jhGBd6NMB8G
+A1UdIwQYMBaAFI80QmjcZ06PxCKexXxJ5avdRL4eMA0GCSqGSIb3DQEBCwUAA4IB
+AQCg6PjUSSZV+4bvejcVMvgXmKzfD95osWn0ctnoMBxPDa+m+Gg+BcLT2IlFAe3E
+KYMvu4T295WQc92rjKYqW6cirFppng9uEFW2mZLimxaSmutsTftE3sbMVMJ/SLYN
+PV7TFv6mcBSIFWXwmBOIpbh4BUcVfONTvdSfIqfyAVxsq4xzc2nc6hPBpAm21Ayj
+ToC1ev/TbDJ8VllFZiEVmWWlIP3aNzAm8S2mOpxPB2WnanaZHSrvXLFhstyzwrjD
+yO1/isOZ7wtr7rcuTJdEvvvCimOZlkfRhaDoTew9tQ0E2FVpzzSinw02qmQ1xIE9
+5/H5ZzJSPkpeAHWEPnKkxg0v
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIDZTCCAk2gAwIBAgIUV1FckwXElyek1onFnQ9kL7Bk4N8wDQYJKoZIhvcNAQEL
+BQAwQjELMAkGA1UEBhMCQ04xIjAgBgNVBAoMGUJCTCBUZWNobm9sb2dpZXMgQ28u
+LCBMdGQxDzANBgNVBAMMBkJCTCBDQTAeFw0yMjA0MDQwMzQyMTFaFw0zMjA0MDEw
+MzQyMTFaMEIxCzAJBgNVBAYTAkNOMSIwIAYDVQQKDBlCQkwgVGVjaG5vbG9naWVz
+IENvLiwgTHRkMQ8wDQYDVQQDDAZCQkwgQ0EwggEiMA0GCSqGSIb3DQEBAQUAA4IB
+DwAwggEKAoIBAQDL3pnDdxGOk5Z6vugiT4dpM0ju+3Xatxz09UY7mbj4tkIdby4H
+oeEdiYSZjc5LJngJuCHwtEbBJt1BriRdSVrF6M9D2UaBDyamEo0dxwSaVxZiDVWC
+eeCPdELpFZdEhSNTaT4O7zgvcnFsfHMa/0vMAkvE7i0qp3mjEzYLfz60axcDoJLk
+p7n6xKXI+cJbA4IlToFjpSldPmC+ynOo7YAOsXt7AYKY6Glz0BwUVzSJxU+/+VFy
+/QrmYGNwlrQtdREHeRi0SNK32x1+bOndfJP0sojuIrDjKsdCLye5CSZIvqnbowwW
+1jRwZgTBR29Zp2nzCoxJYcU9TSQp/4KZuWNVAgMBAAGjUzBRMB0GA1UdDgQWBBSP
+NEJo3GdOj8QinsV8SeWr3US+HjAfBgNVHSMEGDAWgBSPNEJo3GdOj8QinsV8SeWr
+3US+HjAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQABlBIT5ZeG
+fgcK1LOh1CN9sTzxMCLbtTPFF1NGGA13mApu6j1h5YELbSKcUqfXzMnVeAb06Htu
+3CoCoe+wj7LONTFO++vBm2/if6Jt/DUw1CAEcNyqeh6ES0NX8LJRVSe0qdTxPJuA
+BdOoo96iX89rRPoxeed1cpq5hZwbeka3+CJGV76itWp35Up5rmmUqrlyQOr/Wax6
+itosIzG0MfhgUzU51A2P/hSnD3NDMXv+wUY/AvqgIL7u7fbDKnku1GzEKIkfH8hm
+Rs6d8SCU89xyrwzQ0PR853irHas3WrHVqab3P+qNwR0YirL0Qk7Xt/q3O1griNg2
+Blbjg3obpHo9
+-----END CERTIFICATE-----
+"""
+
+
+def packet(kind, body):
+    n, size = len(body), b""
+    while True:
+        n, low = divmod(n, 128)
+        size += bytes([low | (128 if n else 0)])
+        if not n:
+            return bytes([kind]) + size + body
+
+
+def unpack(buf):
+    """(type, body, rest) of the first whole packet, or None."""
+    size = 0
+    for i in range(1, min(5, len(buf))):
+        size |= (buf[i] & 127) << 7 * (i - 1)
+        if not buf[i] & 128:
+            end = i + 1 + size
+            return (buf[0], buf[i + 1:end], buf[end:]) if len(buf) >= end else None
+    return None
+
+
+def text(value):
+    raw = value.encode("utf-8")
+    return len(raw).to_bytes(2, "big") + raw
+
+
+class Printer:
+    """A short conversation with one printer."""
+
+    def __init__(self, host, code, dev, sock=None):
+        self.dev, self.buf, self.seq = dev, b"", int(time.time()) % 100000 * 100
+        self.sock = sock or self.connect(host)
+        try:
+            self.sock.settimeout(1)
+            self.sock.sendall(packet(0x10, text("MQTT") + b"\x04\xc2" + (60).to_bytes(2, "big") +
+                                     text("spoolease-sync-%d" % self.seq) + text("bblp") + text(code)))
+            answer = self.receive(0x20, 10)
+            if answer is None or len(answer) < 2:
+                raise SyncError("The printer did not answer the login.")
+            if answer[1]:
+                raise SyncError("The printer refused the login. Check the access code in this plugin's settings.")
+            self.sock.sendall(packet(0x82, b"\x00\x01" + text("device/%s/report" % dev) + b"\x00"))
+            if self.receive(0x90, 10) is None:
+                raise SyncError("The printer did not answer.")
+        except BaseException:
+            self.close()
+            raise
+
+    def connect(self, host):
+        ctx = ssl.create_default_context(cadata=BAMBU_CA)
+        ctx.check_hostname = False  # the certificate names the serial, checked below
+        # http.client only opens the connection, so that OrcaSlicer asks for this
+        # address the way it does for the others.
+        conn = http.client.HTTPSConnection(host, 8883, timeout=10, context=ctx)
+        try:
+            conn.connect()
+        except PermissionError as e:
+            raise SyncError("OrcaSlicer has not allowed access to the printer (%s) yet. Allow it, then press the button again." % host) from e
+        except ssl.SSLCertVerificationError as e:
+            raise SyncError("%s did not identify itself as a Bambu printer: %s" % (host, e.verify_message)) from e
+        except OSError as e:
+            raise SyncError("Could not reach the printer (%s): %s" % (host, e)) from e
+        names = [v for part in conn.sock.getpeercert().get("subject", ()) for k, v in part if k == "commonName"]
+        if names != [self.dev]:
+            conn.close()
+            raise SyncError("The printer at %s is not the one SpoolEase reports. Check the address in this plugin's settings." % host)
+        return conn.sock
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def packets(self, seconds):
+        """(type, body) as they arrive, until the time is up."""
+        end = time.monotonic() + seconds
+        while True:
+            found = unpack(self.buf)
+            if found:
+                kind, body, self.buf = found
+                yield kind, body
+                continue
+            if time.monotonic() >= end:
+                return
+            try:
+                data = self.sock.recv(65536)
+            except TimeoutError:
+                continue
+            except OSError as e:
+                raise SyncError("Lost the connection to the printer: %s" % e) from e
+            if not data:
+                raise SyncError("The printer closed the connection.")
+            self.buf += data
+
+    def receive(self, kind, seconds):
+        return next((body for k, body in self.packets(seconds) if k & 0xF0 == kind & 0xF0), None)
+
+    def ask(self, group, body, wanted, seconds=10):
+        """Send a request and return the first "print" message that fits, or None."""
+        self.seq += 1
+        body = dict(body, sequence_id=str(self.seq))
+        self.sock.sendall(packet(0x30, text("device/%s/request" % self.dev) + json.dumps({group: body}).encode("utf-8")))
+        for kind, raw in self.packets(seconds):
+            if kind & 0xF0 != 0x30:
+                continue
+            start = 2 + int.from_bytes(raw[:2], "big") + (2 if kind & 6 else 0)
+            try:
+                msg = json.loads(raw[start:]).get("print")
+            except (ValueError, AttributeError):
+                continue
+            if isinstance(msg, dict) and wanted(msg, body["sequence_id"]):
+                return msg
+        return None
+
+    def state(self):
+        """(whether it is printing, {(unit, slot): tray})"""
+        msg = self.ask("pushing", {"command": "pushall", "version": 1, "push_target": 1},
+                       lambda m, _: m.get("gcode_state") and (m.get("ams") or {}).get("ams"))
+        if not msg:
+            raise SyncError("The printer did not report its state.")
+        return msg["gcode_state"] in BUSY_STATES, {
+            (str(u.get("id")), str(t.get("id"))): t for u in msg["ams"]["ams"] for t in u.get("tray") or []}
+
+    def profiles(self, size):
+        msg = self.ask("print", {"command": "extrusion_cali_get", "filament_id": "", "nozzle_diameter": size},
+                       lambda m, _: m.get("command") == "extrusion_cali_get" and str(m.get("nozzle_diameter")) == size
+                       and isinstance(m.get("filaments"), list))
+        if not msg:
+            raise SyncError("The printer did not list its K profiles.")
+        return read_profiles(msg)
+
+    def select(self, unit, slot, index, filament_id, size):
+        """Tell the printer which K profile a slot uses; -1 is its default."""
+        msg = self.ask("print", {
+            "command": "extrusion_cali_sel", "cali_idx": index, "filament_id": filament_id, "nozzle_diameter": size,
+            "ams_id": int(unit), "slot_id": int(slot), "tray_id": int(unit) * 4 + int(slot)},
+            lambda m, seq: m.get("command") == "extrusion_cali_sel" and str(m.get("sequence_id")) == seq)
+        if not msg:
+            raise SyncError("The printer did not confirm the change.")
+        if str(msg.get("result")).lower() != "success":
+            raise SyncError("The printer refused the change%s" % (": %s" % msg["reason"] if msg.get("reason") else "."))
+
+
+def set_k(printer, rows, slots):
+    """Send the planned K values. Everything is checked against the printer and the
+    console as they are now, since the plan may be old. Returns {row number: outcome}."""
+    loaded = {(s["printer"], s["unit"], s["slot"]): s["spool_id"] for s in slots}
+    busy, trays = printer.state()
+    if busy:
+        raise SyncError("A print is running. Nothing was sent; try again when it ends.")
+    known, done, sent = {}, {}, {}
+    for i, r in enumerate(rows):
+        key, size = (r["unit"], r["tray"]), r["size"]
+        tray = trays.get(key) or {}
+        if loaded.get((printer.dev, *key)) != r["spool"] or canon_id(tray.get("tray_info_idx")) != r["filament_id"]:
+            done[i] = "Not sent: the slot has changed since the slice. Slice again."
+            continue
+        if r["want"] >= 0:
+            if size not in known:
+                known[size] = printer.profiles(size)
+            if not any(p["index"] == r["want"] and p["name"] == r["want_name"] and p["filament_id"] == r["filament_id"]
+                       and p["nozzle"] == r["nozzle_key"] for p in known[size]):
+                done[i] = "Not sent: the K profiles on the printer have changed. Slice again."
+                continue
+        if to_int(tray.get("cali_idx")) == r["want"]:
+            done[i] = "Already set"
+            continue
+        try:
+            printer.select(*key, r["want"], tray["tray_info_idx"], size)
+            sent[i] = key
+        except SyncError as e:
+            done[i] = str(e)
+            break  # do not keep trying a printer that says no
+    if sent:
+        for wait in (1, 3, 5):
+            time.sleep(wait)
+            try:
+                trays = printer.state()[1]
+            except SyncError:
+                trays = {}
+                break
+            if all(to_int((trays.get(k) or {}).get("cali_idx")) == rows[i]["want"] for i, k in sent.items()):
+                break
+        for i, k in sent.items():
+            ok = to_int((trays.get(k) or {}).get("cali_idx")) == rows[i]["want"]
+            done[i] = "Set" if ok else "Sent, but not confirmed. Check the slot in OrcaSlicer"
+    return done
+
+
 # ------------------------------------------------------------------------ tab
 
 PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><style>
 :root{color-scheme:light dark;--bg:var(--orca-bg,Canvas);--fg:var(--orca-fg,CanvasText)}
 body{font:13px system-ui,sans-serif;margin:0;padding:20px 24px 0;background:var(--bg);color:var(--fg)}
-h1{font-size:18px;margin:0 0 4px}p{margin:0 0 14px;opacity:.75}
+h1{font-size:18px;margin:0 0 4px}h2{font-size:15px;margin:24px 0 4px}tr.ch td{font-weight:600}p{margin:0 0 14px;opacity:.75}
 table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:7px 8px;border-bottom:1px solid #8884}
 td.n{text-align:right;white-space:nowrap}td.i{font-family:ui-monospace,monospace;font-size:12px;opacity:.75}
 .sw{display:inline-block;width:12px;height:12px;border:1px solid #888;border-radius:3px;margin-right:6px;vertical-align:-2px}
@@ -788,6 +1320,9 @@ button{padding:6px 14px}select{max-width:260px}#txt{flex:1}#msg{white-space:pre-
 </style></head><body><h1>SpoolEase</h1>
 <p>Linked spools keep their weight in step with SpoolEase. Tick others to add or link them in your Bambu cloud library. Sealed stock is left out. Nothing is ever deleted.</p>
 <table><thead><tr><th></th><th>#</th><th>Spool</th><th>Filament ID</th><th>Slot</th><th>Left</th><th>Linked</th><th>Action</th><th>Why</th></tr></thead><tbody id="b"></tbody></table>
+<div id="k" hidden><h2>K values for the last slice</h2><p id="kt"></p>
+<table><thead><tr><th>Slot</th><th>#</th><th>Spool</th><th>Nozzle</th><th>K now</th><th>K it should have</th><th>Why</th></tr></thead><tbody id="kb"></tbody></table>
+<p style="margin-top:12px"><button id="ks" disabled>Set K on printer</button> <span id="kn"></span></p></div>
 <div id="bar"><div id="txt"><div id="st"></div><div id="msg">Loading...</div></div><button id="r">Sync now</button><button id="a" disabled>Apply ticked</button></div>
 <script>
 const $=i=>document.getElementById(i),A={create:"Add",link:"Link and set weight",update:"Update weight",none:""};
@@ -807,12 +1342,35 @@ orca.onMessage(d=>{
       if(r.options.some(x=>x[0]+"|"+x[1]===sels[r.spool]))box.dataset.v=sels[r.spool];o.value=box.dataset.v;
       o.onchange=()=>{sels[r.spool]=box.dataset.v=o.value;box.checked=true;box.onchange()};t.append(o)}
     else t.textContent=A[r.action];c().textContent=r.why;b.append(tr)});}
+  if(d.k){$("k").hidden=false;$("kt").textContent=d.k.text;const b=$("kb");b.textContent="";d.k.rows.forEach(r=>{const tr=document.createElement("tr");if(r.change)tr.className="ch";
+    [r.slot,r.spool,r.name,r.nozzle,r.now_text,r.want_text||"-",r.why].forEach(x=>{tr.appendChild(document.createElement("td")).textContent=x});b.append(tr)});
+    const n=d.k.rows.filter(r=>r.change).length;$("ks").disabled=!n||!d.k.ready;$("kn").textContent=n&&!d.k.ready?"Add the printer's address and access code in this plugin's settings to use this.":n?"Changes "+n+(n>1?" slots.":" slot."):""}
   if(d.msg!==undefined){$("msg").textContent=d.msg;$("r").disabled=false;$("a").disabled=!have}
 });
 $("r").onclick=()=>{busy("Syncing...");orca.postMessage({do:"sync"})};
 $("a").onclick=()=>{const p=[...document.querySelectorAll("input:checked")].map(i=>[i.dataset.s,...i.dataset.v.split("|")]);
   if(!p.length){$("msg").textContent="Nothing is ticked.";return}busy("Updating the library...");orca.postMessage({do:"apply",picks:p})};
+$("ks").onclick=()=>{$("ks").disabled=true;$("kn").textContent="Checking the printer...";orca.postMessage({do:"k"})};
 orca.postMessage({do:"show"});
+</script></body></html>"""
+
+POPUP = r"""<!doctype html><html><head><meta charset="utf-8"><style>
+:root{color-scheme:light dark}body{font:13px system-ui,sans-serif;margin:0;padding:16px 20px;background:var(--orca-bg,Canvas);color:var(--orca-fg,CanvasText)}
+p{margin:0 0 12px}table{border-collapse:collapse;width:100%;margin-bottom:14px}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #8884}
+button{padding:6px 14px;margin-right:8px}
+</style></head><body><p id="t">Loading...</p>
+<table><thead><tr><th>Slot</th><th>Spool</th><th>Nozzle</th><th>K now</th><th>K it should have</th></tr></thead><tbody id="b"></tbody></table>
+<button id="s" disabled>Set K on printer</button><button id="c">Not now</button>
+<script>
+const $=i=>document.getElementById(i);let shown=0,timer;
+orca.onMessage(d=>{if(!d||!d.k)return;clearTimeout(timer);const rows=d.k.rows.filter(r=>r.change);
+  if(rows.length||!shown){$("b").textContent="";rows.forEach(r=>{const tr=document.createElement("tr");
+    [r.slot,"#"+r.spool+" "+r.name,r.nozzle,r.now_text,r.want_text].forEach(x=>{tr.appendChild(document.createElement("td")).textContent=x});$("b").append(tr)})}
+  shown=rows.length;$("t").textContent=d.k.text;$("s").disabled=!shown||!d.k.ready;$("c").textContent=shown?"Not now":"Close";
+  if(!shown)timer=setTimeout(()=>orca.close(),4000)});
+$("s").onclick=()=>{$("s").disabled=true;$("t").textContent="Checking the printer...";orca.postMessage({do:"k"})};
+$("c").onclick=()=>orca.close();
+orca.postMessage({do:"k_show"});
 </script></body></html>"""
 
 SETTINGS_PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><style>
@@ -826,9 +1384,15 @@ small{display:block;opacity:.75;margin:-6px 0 12px}</style></head><body>
 <small>Less safe: another device on your network could pose as the console and read your API token. Only use this on a network you trust. Bambu's certificate is always checked.</small>
 <label><input type="checkbox" id="auto_update_weights"> Keep linked spools' weights up to date in the background</label>
 <label><input type="checkbox" id="notify_when_ok"> Also notify when there is enough filament</label>
+<label><input type="checkbox" id="k_preview"> After slicing, show which K value each slot should have</label>
+<label><input type="checkbox" id="k_popup"> Open a window when a slot's K should change</label>
+<small>Needs SpoolEase check selected in the process preset, under Others > Slicing Pipeline Plugin, and Preferences > Log Level set to debug.</small>
+<label>Printer IP address<input type="text" id="printer_ip"></label>
+<label>Printer LAN access code<input type="password" id="printer_code" autocomplete="off"></label>
+<small>Only for the "Set K on printer" button. Nothing is sent until you press it. OrcaSlicer stores the code unencrypted.</small>
 <button id="s">Save</button> <span id="m"></span>
 <script>
-const D=__DEFAULTS__,T=["console_url","api_token"],C=["skip_cert_check","auto_update_weights","notify_when_ok"],$=i=>document.getElementById(i);let cur={};
+const D=__DEFAULTS__,T=["console_url","api_token","printer_ip","printer_code"],C=["skip_cert_check","auto_update_weights","notify_when_ok","k_preview","k_popup"],$=i=>document.getElementById(i);let cur={};
 function show(c){cur=Object.assign({},D,c||{});T.forEach(k=>$(k).value=cur[k]);C.forEach(k=>$(k).checked=!!cur[k])}
 show(orca.getConfig());if(orca.onConfig)orca.onConfig(show);
 $("s").onclick=()=>{T.forEach(k=>cur[k]=$(k).value.trim());C.forEach(k=>cur[k]=$(k).checked);orca.saveConfig(cur);$("m").textContent="Saved"};
@@ -877,6 +1441,8 @@ class SyncSession:
 
 _settings_owner = None
 _page = None
+_popup = None  # the window with K changes
+_refused = set()
 _jobs = queue.Queue()
 
 
@@ -896,9 +1462,54 @@ def notify(text, important):
         level.ImportantNotificationLevel if important else level.RegularNotificationLevel, "SpoolEase: " + text)
 
 
+def log_folder():
+    """<data folder>/log, from <data folder>/orca_plugins/plugin_data/<this plugin>."""
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(_storage)))), "log")
+
+
 def post(data):
     if _page is not None:
         _page.post_message(data)
+    if _popup is not None and "k" in data and _popup.is_open():
+        _popup.post(data)
+
+
+def open_popup():
+    global _popup
+    if _popup is None or not _popup.is_open():  # an open one is updated by post()
+        _popup = orca.host.ui.create_window(html=POPUP, title="SpoolEase: K values", width=720, height=300,
+                                            on_message=popup_message)
+
+
+def popup_message(message):  # on the UI thread
+    if isinstance(message, dict) and message.get("do") == "k":
+        _jobs.put(("k", None))
+    elif isinstance(message, dict) and message.get("do") == "k_show":
+        _jobs.put(("k_show", None))
+
+
+def allowed(host, port):
+    """Let OrcaSlicer ask for permission and wait for the answer. That only works on the
+    UI thread, inside a call to one of this plugin's capabilities, such as the tab's
+    on_message. On the worker the first try always fails, and in the callback of a
+    window OrcaSlicer does not ask at all."""
+    try:
+        sys.audit("http.client.connect", None, host, port)
+    except PermissionError:
+        return False
+    return True
+
+
+def start(job, picks=None):
+    """The tab asked for a job."""
+    cfg = settings()
+    console, printer, used = console_host(cfg), cfg["printer_ip"].strip(), hosts_in_use(cfg)
+    host, port = (printer, 8883) if job == "k" else (console, 443)
+    if host in used and not allowed(host, port):
+        return _jobs.put(("denied", (job, host)))
+    if job == "show" and printer in used and printer not in _refused and not allowed(printer, 8883):
+        _refused.add(printer)  # asked now so that the window's button works at once; a no can wait for the button
+    _jobs.put((job, picks))
 
 
 class Worker(threading.Thread):
@@ -914,6 +1525,11 @@ class Worker(threading.Thread):
         self.seen = {}        # and at the last quick look
         self.failures = 0
         self.last_need = None
+        self.k = None         # K preview of the last slice
+        self.hosts = None     # the addresses in hosts.json
+        self.offered = None   # the changes the window was last opened for
+        self.step_due = float("inf")  # when to conclude that a slice ran without the check step
+        self.step_ran = float("-inf")
         self.status = {"status": "Not synced yet.", "bad": False}
         self.next_poll = self.next_sync = time.monotonic() + 15
 
@@ -924,21 +1540,28 @@ class Worker(threading.Thread):
     def run(self):
         while not self.stopping:
             try:
-                job = _jobs.get(timeout=max(0.1, min(self.next_poll, self.next_sync) - time.monotonic()))
+                job = _jobs.get(timeout=max(0.1, min(self.next_poll, self.next_sync, self.step_due) - time.monotonic()))
             except queue.Empty:
                 job = ("tick", None)
             if job is None or self.stopping:
                 return
             try:
+                self.remember_hosts()
                 getattr(self, "do_" + job[0])(job[1])
             except Exception as e:  # noqa: BLE001 - the thread has to survive anything
                 log("%s: %r" % (job[0], e))
+
+    def remember_hosts(self):
+        hosts = hosts_in_use(settings())
+        if hosts != self.hosts:
+            self.hosts = hosts  # first, so that a full disk is reported once
+            write_json("hosts.json", hosts)
 
     # jobs
 
     def do_check(self, need):
         # The step can run more than once for one slice.
-        now = time.monotonic()
+        now = self.step_ran = time.monotonic()
         if self.last_need and self.last_need[0] == need and now - self.last_need[1] < 20:
             return
         self.last_need = (need, now)
@@ -946,18 +1569,117 @@ class Worker(threading.Thread):
             cfg = settings()
             console = Console(cfg)
             slots = console.slots()
-            if any(s["spool_id"] not in self.spools for s in slots):
+            if cfg["k_preview"] or any(s["spool_id"] not in self.spools for s in slots):
                 self.spools = console.spools()
             status, rows = check(need, slots, self.spools, cfg["near_limit_g"])
             if status != "ok" or cfg["notify_when_ok"]:
                 notify(check_message(rows), status != "ok")
         except SyncError as e:
-            notify("Could not check the filament: %s" % e, True)
+            if settings()["k_preview"]:
+                self.show_k([], "%s: Could not work out the K values: %s" % (time.strftime("%H:%M"), e))
+            return notify("Could not check the filament: %s" % e, True)
+        if cfg["k_preview"]:
+            self.preview_k(rows, slots)
+
+    def do_sliced(self, _):
+        """OrcaSlicer finished a slice. Only the check step may read its G-code,
+        and that step has to be selected in each process preset."""
+        self.step_due = time.monotonic() + 5
+
+    def do_k_show(self, _):
+        """The window has loaded."""
+        if self.k:
+            post(self.k)
+
+    def do_denied(self, what):
+        job, host = what
+        if job == "k":
+            return self.show_k((self.k or {}).get("k", {}).get("rows", []),
+                               "OrcaSlicer was not allowed to contact the printer. Nothing was sent.")
+        self.status = {"bad": True, "status": "OrcaSlicer was not allowed to contact SpoolEase (%s)." % host}
+        post({**self.status, "msg": ""})
+
+    def do_k(self, _):
+        """The "Set K on printer" button."""
+        rows = [r for r in (self.k or {}).get("k", {}).get("rows", []) if r["change"]]
+        if not rows:
+            return post(self.k or {})
+        every, results = self.k["k"]["rows"], []
+        try:
+            cfg = settings()
+            if not (cfg["printer_ip"] and cfg["printer_code"]):
+                raise SyncError("Add the printer's address and access code in this plugin's settings first.")
+            if len({r["dev"] for r in rows}) > 1:
+                raise SyncError("The slots are on different printers, and this plugin has the address of only one.")
+            slots = Console(cfg).slots()
+            printer = Printer(cfg["printer_ip"].strip(), cfg["printer_code"].strip(), rows[0]["dev"])
+            try:
+                done = set_k(printer, rows, slots)
+            finally:
+                printer.close()
+            for i, r in enumerate(rows):
+                r["why"] = done.get(i, "Not sent")
+                if r["why"] in ("Set", "Already set"):
+                    r.update(now=r["want"], now_text=r["want_text"], change=False)
+                results.append("%s: %s" % (r["slot"], r["why"]))
+            log("K: %s" % "; ".join(results))
+            message = "; ".join(results)
+        except Exception as e:  # noqa: BLE001 - shown in the tab instead
+            log("K: %r" % e)
+            message = str(e)
+        self.show_k(every, "%s: %s" % (time.strftime("%H:%M"), message))
+
+    def waiting_k(self, cfg):
+        """The tab always says where the K preview stands."""
+        if not cfg["k_preview"]:
+            self.k = None
+        elif self.k is not None:
+            self.k["k"]["ready"] = bool(cfg["printer_ip"] and cfg["printer_code"])
+        else:
+            self.show_k([], "Waiting for a slice. " + STEP_HINT)
+
+    def show_k(self, rows, text):
+        cfg = settings()
+        self.k = {"k": {"rows": rows, "text": text, "ready": bool(cfg["printer_ip"] and cfg["printer_code"])}}
+        post(self.k)
+
+    def preview_k(self, rows, slots):
+        out, busy = [], False
+        try:
+            for dev in sorted({s["printer"] for r in rows for s in r["fits"]}):
+                printer = read_printer(log_folder(), dev, [(s["unit"], s["slot"]) for s in slots if s["printer"] == dev])
+                out += plan_k(rows, self.spools, dev, printer)
+                busy = busy or printer["busy"]
+            n = sum(r["change"] for r in out)
+            text = "%d of %d matching slots would change. Nothing has been sent.%s" % (
+                n, len(out), " A print is running, so changes have to wait until it ends." if busy else "")
+            if not out:
+                text = "No loaded spool matches the filaments of this slice."
+        except Exception as e:  # noqa: BLE001 - shown in the tab instead
+            log("K preview: %r" % e)
+            return self.show_k([], "%s: Could not work out the K values: %s" % (time.strftime("%H:%M"), e))
+        self.show_k(out, "%s: %s" % (time.strftime("%H:%M"), text))
+        changes = [(r["dev"], r["slot"], r["spool"], r["now"], r["want"]) for r in out if r["change"]]
+        if changes and settings()["k_popup"] and self.k["k"]["ready"] and not busy and changes != self.offered:
+            try:
+                open_popup()
+                self.offered = changes
+                return
+            except Exception as e:  # noqa: BLE001 - the notification is the fallback
+                log("K window: %r" % e)
+        if changes:
+            notify("K values to set in the SpoolEase tab: " + "; ".join(
+                "%s should have %s, has %s" % (r["slot"], r["want_text"], r["now_text"]) for r in out if r["change"]), False)
+        else:
+            self.offered = None
 
     def do_show(self, _):
         """The tab was opened."""
+        self.waiting_k(settings())
         if self.session:
             post({**self.status, "rows": self.session.rows, "msg": ""})
+        if self.k:
+            post(self.k)
         self.sync(asked=True)
 
     def do_sync(self, _):
@@ -978,6 +1700,11 @@ class Worker(threading.Thread):
         now = time.monotonic()
         cfg = settings()
         ready = cfg["console_url"] and cfg["api_token"]
+        if now >= self.step_due:
+            self.step_due = float("inf")
+            if cfg["k_preview"] and now - self.step_ran > 30:
+                self.show_k([], "%s: You sliced, but the SpoolEase check step did not run, so the K values are unknown. %s" % (
+                    time.strftime("%H:%M"), STEP_HINT))
         if now >= self.next_sync:
             if ready:
                 return self.sync()
@@ -1068,6 +1795,10 @@ if orca is not None:
             if self.worker:
                 self.worker.stop()
 
+        def on_lifecycle_event(self, event, ctx):  # on the slicing thread, so only pass it on
+            if event == orca.LifecycleEvent.GCodeExportFinished:
+                _jobs.put(("sliced", None))
+
         def execute(self):
             _jobs.put(("sync", None))
             return orca.ExecutionResult.success("Syncing weights. See the SpoolEase tab.")
@@ -1088,8 +1819,8 @@ if orca is not None:
             return PAGE
 
         def on_message(self, message):  # on the UI thread, so only pass it on
-            if isinstance(message, dict) and message.get("do") in ("show", "sync", "apply"):
-                _jobs.put((message["do"], message.get("picks") or []))
+            if isinstance(message, dict) and message.get("do") in ("show", "sync", "apply", "k"):
+                start(message["do"], message.get("picks") or [])
 
     class SpoolEaseCheck(orca.slicing.SlicingPipelineCapabilityBase):
         def get_name(self):
@@ -1109,7 +1840,12 @@ if orca is not None:
     @orca.plugin
     class SpoolEasePlugin(orca.base):
         def register_capabilities(self):
-            orca.request_permissions(network=["https://api.bambulab.com"], threading=True)
+            urls = ["https://api.bambulab.com"]
+            try:
+                orca.request_permissions(network=urls + hosts_at_load(), threading=True)
+            except ValueError as e:  # a mistyped address must not keep the plugin from loading
+                log("permissions: %r" % e)
+                orca.request_permissions(network=urls, threading=True)
             orca.register_capability(SpoolEasePage)
             orca.register_capability(SpoolEaseSync)
             orca.register_capability(SpoolEaseCheck)

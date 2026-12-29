@@ -1,8 +1,9 @@
 # SpoolEase Sync for OrcaSlicer
 
 An OrcaSlicer 2.5 plugin that keeps your Bambu cloud filament library in step with a
-[SpoolEase](https://www.spoolease.io) console, including third-party filament. It can also check
-after slicing that the loaded spools hold enough filament.
+[SpoolEase](https://www.spoolease.io) console, including third-party filament. After slicing, it can
+also check that the loaded spools hold enough filament, and set each slot's K value (pressure advance)
+[from SpoolEase](#optional-k-values-after-slicing).
 
 Unofficial; not affiliated with SpoolEase, Bambu Lab or OrcaSlicer.
 
@@ -43,7 +44,7 @@ When several spools look the same, the tab suggests the closest weights and lets
 
 ## Requirements
 
-- OrcaSlicer 2.5. Used with 2.5.4 on Windows; other systems are untested.
+- OrcaSlicer 2.5. Used with 2.5.5 on Windows; other systems are untested.
 - The Open Bambu Networking plugin, signed in to your Bambu account
 - The Bambu Filament Manager plugin, to see the library. Use 0.3.2 or later.
 - A SpoolEase console reachable over HTTPS. The console's own certificate is self-signed, so either put
@@ -55,12 +56,15 @@ When several spools look the same, the tab suggests the closest weights and lets
 1. Download `spoolease_sync.py` from this page: open the file, then use *Download raw file*.
 2. In SpoolEase, create an API token: gear icon, *API* tab.
 3. In OrcaSlicer's Plugins window, choose *Install local plugin* and pick the file. Turn it on and
-   allow what it asks for: access to `api.bambulab.com` and running in the background.
+   allow what it asks for: access to `api.bambulab.com` and running in the background. After an update it
+   also lists the console and printer addresses you entered, because OrcaSlicer forgets permissions at
+   every install. If you say no, OrcaSlicer does not load the plugin.
 4. In the plugin's *Config* tab, under *SpoolEase sync*, enter the SpoolEase API address
    (`https://...`) and the token, then save. If you connect straight to the console, see
    [Self-signed certificates](#self-signed-certificates).
-5. Open the *SpoolEase* tab. OrcaSlicer asks to allow access to your console's address; allow it, then
-   press *Sync now*. With many plugin tabs, it may be under the small arrow at the end of the tab bar.
+5. Open the *SpoolEase* tab. OrcaSlicer asks to allow access to your console's address, and to your
+   printer's if you entered it; allow it, then press *Sync now*. With many plugin tabs, it may be under
+   the small arrow at the end of the tab bar.
 6. Check the list, tick the spools you want, and press *Apply ticked*. Bambu-branded spools start
    unticked, because Filament Manager can add tagged ones itself.
 7. For the filament check, select *SpoolEase check* under Process settings > Others > Slicing
@@ -100,6 +104,7 @@ plugin is turned off. Nothing runs outside OrcaSlicer. Without an address and to
 | After a failed sync | Tries again after 2 minutes. One notification after three failures in a row | SpoolEase, Bambu cloud |
 | When you open the tab | Full sync | SpoolEase, Bambu cloud |
 | After a slice, if *SpoolEase check* is selected | Compares the slice with the loaded spools | SpoolEase |
+| When you press *Set K on printer* | Checks the slots, then sets their K values | SpoolEase, your printer |
 
 Turning off *Keep linked spools' weights up to date in the background* stops the automatic weight
 changes, but the plugin still reads from both on the same schedule. To stop everything, turn the
@@ -108,15 +113,19 @@ plugin off.
 ## Your data
 
 - **SpoolEase** is only read. A full sync downloads the console's whole store backup, because that is
-  where the spool list is. Only the spool table in it is used, and the backup is not saved.
+  where the spool list is. Only the spool table and the K values in it are used, and the backup is not saved.
 - **Bambu cloud** gets the product, color, weight and SpoolEase number of spools you add, and the
   weight of spools you link. Library entries are never deleted.
 - **Your Bambu login** is read from OrcaSlicer's `obn.auth.json` and sent only to Bambu's API.
 - **Your SpoolEase token** is stored unencrypted in OrcaSlicer's plugin settings and sent only to the
   address you entered.
-- **Two small files** are kept in `orca_plugins/plugin_data/spoolease_sync` in OrcaSlicer's data
-  folder (`%APPDATA%\OrcaSlicer` on Windows): `links.json` (which spool is linked to which entry) and
-  `slots.json` (what is in each slot, for the patch below).
+- **Your printer** is only contacted when you press *Set K on printer*. Its access code is stored
+  unencrypted in the plugin settings and sent only to the address you entered, after the printer proves its
+  serial number with its Bambu certificate.
+- **Three small files** are kept in `orca_plugins/plugin_data/spoolease_sync` in OrcaSlicer's data
+  folder (`%APPDATA%\OrcaSlicer` on Windows): `links.json` (which spool is linked to which entry),
+  `slots.json` (what is in each slot, for the patch below) and `hosts.json` (the console and printer
+  addresses, to ask for permission after an update).
 
 ## Optional: Filament Manager patch
 
@@ -183,6 +192,37 @@ To undo it, turn the copy off or remove it, and turn the original back on. The o
 changed.
 
 Bambu Filament Manager has no license, so please don't share the patched copy.
+
+## Optional: K values after slicing
+
+With a filament track switch installed, SpoolEase 0.8 sets a slot's filament but not its K value
+(pressure advance), because the slot could feed either nozzle. The slot then keeps the K of the
+spool that was there before.
+
+Turn on **After slicing, show which K value each slot should have** in the settings. After each slice,
+the **SpoolEase** tab lists the slots that match the sliced filaments, the nozzle the slice uses, the K
+profile each slot holds now, and the one saved on its spool in SpoolEase.
+
+If a slot needs a different K, a small window opens with the change. Press **Set K on printer** there or in
+the tab to apply it. Nothing is sent until you do. The window does not open during a print, or twice in a
+row for the same change; you get a notification instead. You can turn the window off in the settings.
+
+- **Needs the printer's IP address and LAN access code** in the settings, and a printer that accepts
+  commands over the local network. On recent firmware that usually means LAN Only mode with Developer Mode
+  on. Only one printer is supported.
+- **Checks first.** It sends nothing during a print, or to a slot if its spool, filament or the
+  printer's K profiles changed since the slice. Afterwards it reads the slots back.
+- **Press it for the plate you are about to print.** Slicing another plate for the other nozzle can change
+  which K a slot needs.
+- **A spool without a saved K** keeps the slot's profile if it is for the same filament and nozzle.
+  Otherwise the slot goes back to the printer's default.
+- **Needs the *SpoolEase check* step** in every process preset you slice with: **Others > Slicing Pipeline
+  Plugin**, then save the preset. OrcaSlicer only lets a plugin read a slice through that step. The tab says
+  so if a slice ran without it.
+- **Needs Preferences > Log Level** set to *debug*, because the plugin reads the printer's slots and K
+  profiles from OrcaSlicer's log. If it says the profiles are missing, open an
+  AMS slot's settings once.
+- **One K per slot.** If a plate uses the same filament on both nozzles, no single K fits, and it says so.
 
 ## Good to know
 

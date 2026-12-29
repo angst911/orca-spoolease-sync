@@ -1,5 +1,5 @@
 """Offline tests: python test_spoolease_sync.py [store-dump] [slots.json] [sliced.gcode]"""
-import copy, json, os, sys, tempfile, types, unittest
+import copy, json, os, socket, sys, tempfile, threading, types, unittest
 import spoolease_sync as m
 
 ARGS = [a for a in sys.argv[1:] if os.path.isfile(a)]
@@ -190,6 +190,183 @@ class Check(unittest.TestCase):
         self.assertEqual(self.st(300, "GFSNL04", "#161616")[0], "low")
 
 
+class KWatch(unittest.TestCase):
+    setUp, tearDown = Background.setUp, Background.tearDown
+    def texts(self): return [p["k"]["text"] for p in self.posts if "k" in p]
+    def sliced(self, step):
+        if step: self.w.last_need = None; self.w.do_check([{"id": "GFSNL04", "color": "#000000", "type": "PLA", "name": "X", "grams": 5.0, "nozzles": [[0, "HS00-0.4"]]}])
+        self.w.do_sliced(None); self.w.next_poll = self.w.next_sync = 1e12; self.w.step_due = 0; self.w.do_tick(None)
+    def test_says_when_the_check_step_did_not_run(self):
+        self.sliced(False); self.w.do_show(None); self.assertEqual(self.texts(), [])
+        self.cfg["k_preview"] = True; old, m.read_printer = m.read_printer, lambda *a: {"held": {("0", "0"): 9}, "busy": False, "profiles": [{"index": 9, "nozzle": [0, "HS00-0.4"], "filament_id": "X", "name": "Other", "k": .03}]}
+        try:
+            self.w.do_show(None); self.assertIn("Waiting for a slice", self.texts()[-1]); self.assertIn("Slicing Pipeline Plugin", self.texts()[-1])
+            self.sliced(False); self.assertIn("did not run", self.texts()[-1])
+            self.sliced(True); self.assertIn("1 of 1", self.texts()[-1])
+            r = self.w.k["k"]["rows"][0]; self.assertEqual((r["slot"], r["want"], r["change"]), ("A1", -1, True))
+            ok = self.con.slots
+            def down(): raise m.SyncError("console down")
+            self.con.slots = down; self.sliced(True); self.assertIn("console down", self.texts()[-1]); self.con.slots = ok
+            self.posts.clear(); self.w.do_show(None); self.assertEqual(len(self.texts()), 1)
+        finally: m.read_printer = old
+
+
+class KPreview(unittest.TestCase):
+    """Two nozzles, as with a filament track switch. All names and numbers are made up."""
+    L, R = [1, "HS00-0.4"], [0, "HS00-0.4"]
+    def prof(self, i, name, k, fid="GFSNL04", nozzle=None): return {"index": i, "nozzle": nozzle or self.L, "filament_id": fid, "name": name, "k": k}
+    def setUp(self):
+        self.profiles = [self.prof(7, "SUNLU Black", .015), self.prof(20, "SUNLU Red", .018), self.prof(9, "PCTG Grey", .025, "X1"), self.prof(30, "SUNLU Black", .03, nozzle=self.R)]
+        self.spool = {"brand": "SUNLU", "type": "PLA", "subtype": "", "color_name": "Black", "filament_id": "GFSNL04", "k": {("P", 1, "HS00-0.4"): {"name": "SUNLU Black", "k": .015}, ("P", 0, "HS00-0.4"): {"name": "SUNLU Black", "k": .03}}}
+    def plan(self, held, nozzles=None):
+        slot = {"printer": "P", "unit": "0", "slot": "2", "label": "A3", "spool_id": "3"}
+        return m.plan_k([{"fits": [slot], "nozzles": nozzles or [self.L]}], {"3": self.spool}, "P", {"held": {("0", "2"): held}, "profiles": self.profiles})[0]
+    def got(self, *a): r = self.plan(*a); return r["want"], r["change"]
+    def test_nozzle_decides(self):
+        self.assertEqual([self.got(20), self.got(7), self.got(7, [self.R])], [(7, True), (7, False), (30, True)])
+        self.assertEqual([self.got(20, [self.L, self.R]), self.got(20, [None]), self.got(None)], [(None, False)] * 3)
+    def test_no_saved_k(self):
+        self.spool["k"] = {}
+        self.assertEqual([self.got(20), self.got(9), self.got(30), self.got(-1)], [(20, False), (-1, True), (-1, True), (-1, False)])
+    def test_reused_number_and_renamed_profile(self):
+        self.profiles[0] = self.prof(7, "PCTG Black", .015, "X1"); self.assertEqual(self.got(7), (-1, True))
+        self.profiles[0] = self.prof(12, "sunlu-black", .02); self.assertEqual(self.got(7), (12, True))
+        self.profiles[0] = self.prof(13, "Other", .015); self.assertEqual(self.got(7), (13, True))
+    def test_reads_nozzle_from_gcode(self):
+        cfg = "; filament_ids = A;B;A\n; filament_colour = #000000;#FFFFFF;#000000\n; filament_type = PLA;PLA;PLA\n; filament used [g] = 5.0,2.0,1.0\n"
+        two = "; filament_map = 1,2,2\n; physical_extruder_map = 1,0\n; nozzle_diameter = 0.4,0.6\n; nozzle_volume_type = Standard,High Flow\n"
+        with tempfile.TemporaryDirectory() as d:
+            def need(text):
+                with open(os.path.join(d, "g"), "w") as fh: fh.write(cfg + text)
+                return [(f["grams"], f["nozzles"]) for f in m.parse_gcode(os.path.join(d, "g"))]
+            self.assertEqual(need(two), [(6.0, [[1, "HS00-0.4"], [0, "HH00-0.6"]]), (2.0, [[0, "HH00-0.6"]])])
+            self.assertEqual(need("; nozzle_diameter = 0.4\n")[1], (2.0, [[0, "HS00-0.4"]]))
+            self.assertEqual(need("; nozzle_diameter = 0.4,0.4\n")[1], (2.0, [None]))
+    def test_reads_newest_from_log(self):
+        def ln(msg, dev="P"): return b"[info] x:parse_json: dev_id=%s, origin playload=%s\n" % (dev.encode(), json.dumps({"print": msg}).encode())
+        def ams(i): return {"command": "push_status", "gcode_state": "IDLE", "ams": {"ams": [{"id": "0", "tray": [{"id": "2", "cali_idx": i}]}]}}
+        def get(size, i, k): return {"command": "extrusion_cali_get", "nozzle_diameter": size, "filaments": [{"cali_idx": i, "extruder_id": 1, "nozzle_id": "HS00-" + (size or "0.4"), "nozzle_diameter": size or "0.4", "filament_id": "OFHmPYRy", "k_value": k, "name": "n"}]}
+        old, m.LOG_CHUNK = m.LOG_CHUNK, 50
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                with self.assertRaises(m.SyncError): m.read_printer(d, "P", [])
+                with open(os.path.join(d, "debug_a.log.0"), "wb") as fh:
+                    fh.write(ln(get("0.4", 5, "0.9")) + ln(ams(1)) + ln(get("0.4", 5, "0.015")) + ln(ams(7)) + ln(ams(3), "OTHER") + b"cut off cali_idx {")
+                got = m.read_printer(d, "P", [("0", "2")])
+        finally: m.LOG_CHUNK = old
+        self.assertEqual((got["held"], got["busy"]), ({("0", "2"): 7}, False))
+        self.assertEqual([(p["index"], p["k"], p["filament_id"]) for p in got["profiles"]], [(5, .015, "GFSNL04")])
+    def test_reads_k_from_store(self):
+        k = json.dumps({"k_info": {"printers": {"P": {"extruders": {"1": {"diameters": {"0.4": {"nozzles": {"HS00-0.4": {"name": "n", "k_value": "0.015"}}}}}}}}}}).encode()
+        raw = dump(line("3") + "\n" + line("13")) + b'{"path":"/store/SPOOLS.EXT/1/3.JSN","length":%d}\n' % len(k) + k + b"\n"
+        s = m.parse_store(raw); self.assertEqual((s["3"]["k"], s["13"]["k"]), ({("P", 1, "HS00-0.4"): {"name": "n", "k": .015}}, {}))
+
+
+class FakePrinter(threading.Thread):
+    """Speaks the printer's side of MQTT over a socket pair."""
+    def __init__(self, tray=-1, code="ok", state="FINISH", result="success", sticks=True, fid="OFHmPYRy", name="SUNLU Black"):
+        super().__init__(daemon=True); self.mine, self.theirs = socket.socketpair(); self.sent, self.login = [], None
+        self.tray, self.code, self.state, self.result, self.sticks, self.fid, self.name = tray, code, state, result, sticks, fid, name; self.start()
+    def push(self, msg):
+        raw = m.packet(0x30, m.text("device/P/report") + json.dumps({"print": msg}).encode())
+        self.mine.sendall(raw[:7]); self.mine.sendall(raw[7:])
+    def run(self):
+        buf = b""
+        while True:
+            try: data = self.mine.recv(4096)
+            except OSError: data = b""
+            if not data: return self.mine.close()
+            buf += data
+            while m.unpack(buf):
+                kind, body, buf = m.unpack(buf)
+                if kind == 0x10: self.login = body; self.mine.sendall(m.packet(0x20, bytes([0, 0 if body.endswith(m.text(self.code)) else 5])))
+                elif kind == 0x82: self.mine.sendall(m.packet(0x90, body[:2] + b"\0"))
+                elif kind == 0x30:
+                    n = int.from_bytes(body[:2], "big"); assert body[2:2 + n] == b"device/P/request"
+                    group, q = next(iter(json.loads(body[2 + n:]).items())); c = q["command"]
+                    self.push({"command": "push_status", "gcode_state": "RUNNING"}); self.push({"command": "extrusion_cali_sel", "sequence_id": "20001", "result": "fail"})
+                    if c == "pushall": self.push({"command": "push_status", "gcode_state": self.state, "pad": "x" * 30000, "ams": {"ams": [{"id": "0", "tray": [{"id": "2", "tray_info_idx": self.fid, "cali_idx": self.tray}]}]}})
+                    elif c == "extrusion_cali_get": self.push({"command": c, "nozzle_diameter": q["nozzle_diameter"], "filaments": [{"cali_idx": 7, "extruder_id": 1, "nozzle_id": "HS00-0.4", "filament_id": "GFSNL04", "k_value": "0.015", "name": self.name}]})
+                    else:
+                        self.sent.append(q)
+                        if self.result == "success" and self.sticks: self.tray = q["cali_idx"]
+                        if self.result: self.push(dict(q, result=self.result, reason="no" if self.result == "fail" else ""))
+
+
+class SetK(unittest.TestCase):
+    setUp0, tearDown0 = Background.setUp, Background.tearDown
+    def setUp(self):
+        self.setUp0(); self.old_sleep, m.time.sleep = m.time.sleep, lambda s: None; self.old_printer = m.Printer
+        self.cfg.update(k_preview=True, printer_ip="1.2.3.4", printer_code="ok"); self.con.sl[0].update(slot="2", label="A3")
+        self.row = {"slot": "A3", "spool": "3", "name": "", "now": 20, "now_text": "Red", "nozzle": "", "want": 7, "want_text": "0.015 SUNLU Black", "change": True, "why": "",
+                    "dev": "P", "unit": "0", "tray": "2", "filament_id": "GFSNL04", "nozzle_key": [1, "HS00-0.4"], "size": "0.4", "want_name": "SUNLU Black"}
+    def tearDown(self): m.time.sleep, m.Printer = self.old_sleep, self.old_printer; self.tearDown0()
+    def press(self, change=None, **kw):
+        fake = FakePrinter(**kw); real = self.old_printer
+        m.Printer = lambda host, code, dev: real(host, code, dev, sock=fake.theirs)
+        self.w.k = {"k": {"rows": [dict(self.row, **(change or {}))], "text": ""}}; self.w.do_k(None)
+        return self.posts[-1]["k"], fake
+    def test_sets_and_confirms(self):
+        k, f = self.press(); r = k["rows"][0]
+        self.assertEqual((r["why"], r["change"], r["now"]), ("Set", False, 7)); q = f.sent[0]; self.assertEqual(len(f.sent), 1)
+        self.assertEqual({x: q[x] for x in q if x != "sequence_id"}, {"command": "extrusion_cali_sel", "cali_idx": 7, "filament_id": "OFHmPYRy", "nozzle_diameter": "0.4", "ams_id": 0, "slot_id": 2, "tray_id": 2})
+        k, f = self.press({"want": -1, "want_name": ""}, tray=9); self.assertEqual((f.sent[0]["cali_idx"], k["rows"][0]["why"]), (-1, "Set"))
+    def test_sends_nothing_when_things_changed(self):
+        for change, kw, why in (({}, {"state": "RUNNING"}, "A print is running"), ({}, {"tray": 7}, "Already set"), ({}, {"fid": "GFG00"}, "slot has changed"), ({"spool": "50"}, {}, "slot has changed"),
+                                ({}, {"name": "PCTG"}, "profiles on the printer have changed"), ({}, {"code": "other"}, "refused the login")):
+            k, f = self.press(change, **kw); self.assertEqual(f.sent, []); self.assertIn(why, k["text"])
+    def test_does_not_claim_success(self):
+        for kw, why in (({"result": "fail"}, "refused the change: no"), ({"sticks": False}, "not confirmed")):
+            k, f = self.press(**kw); self.assertIn(why, k["text"]); self.assertTrue(k["rows"][0]["change"])
+        self.cfg["printer_code"] = ""; k, f = self.press(); self.assertIn("access code", k["text"]); self.assertFalse(k["ready"]); self.assertIsNone(f.login)
+    def test_window(self):
+        opened = []; win = types.SimpleNamespace(is_open=lambda: True, post=opened.append); row = dict(self.row); busy = [False]
+        old = m.read_printer, m.plan_k, m.open_popup, m._popup; m.read_printer = lambda *a: {"busy": busy[0]}; m.plan_k = lambda *a: [dict(row)]
+        m.open_popup = lambda: opened.append("open"); fits = [{"fits": [{"printer": "P"}]}]; go = lambda: (opened.clear(), self.notes.clear(), self.w.preview_k(fits, []), (list(opened), len(self.notes)))[-1]
+        try:
+            self.assertEqual(go(), (["open"], 0)); self.assertEqual(go(), ([], 1))  # the same change is not offered twice
+            row["want"] = 8; busy[0] = True; self.assertEqual(go(), ([], 1)); busy[0] = False; self.assertEqual(go(), (["open"], 0))
+            row["change"] = False; self.assertEqual(go(), ([], 0)); row["change"] = True; self.assertEqual(go(), (["open"], 0))
+            self.w.offered = None; self.cfg["k_popup"] = False; self.assertEqual(go(), ([], 1)); self.cfg["k_popup"] = True
+            self.cfg["printer_code"] = ""; self.assertEqual(go(), ([], 1)); self.cfg["printer_code"] = "ok"
+            m.open_popup = lambda: 1 / 0; self.assertEqual(go(), ([], 1))
+            m._popup = win; opened.clear(); self.w.do_k_show(None); m.post({"msg": "x"}); self.assertEqual([list(x) for x in opened], [["k"]])
+        finally: m.read_printer, m.plan_k, m.open_popup, m._popup = old
+    def test_pages_ask_first(self):
+        asked, deny = [], []; old, m.sys = m.sys, types.SimpleNamespace(audit=lambda e, c, h, p: asked.append((e, h, p)) or (deny and deny.pop()()))
+        def no(): raise PermissionError()
+        def go(*a, d=False): asked.clear(); deny.extend([no] * d); m.start(*a); return [x[1:] for x in asked], m._jobs.get_nowait()
+        try:
+            self.assertEqual(go("k"), ([("1.2.3.4", 8883)], ("k", None))); self.assertEqual(asked[0][0], "http.client.connect")
+            self.assertEqual(go("k", d=True)[1], ("denied", ("k", "1.2.3.4")))
+            self.assertEqual(go("apply", [["3", "add"]]), ([("x", 443)], ("apply", [["3", "add"]]))); self.assertEqual(go("show", [], d=True)[1], ("denied", ("show", "x")))
+            both = [("x", 443), ("1.2.3.4", 8883)]; self.assertEqual(go("show", []), (both, ("show", [])))
+            deny.append(no); real = m.allowed; m.allowed = lambda h, p: (h == "x" and (asked.append(("", h, p)) or True)) or real(h, p)
+            try: self.assertEqual([go("show", []), go("show", [])], [(both, ("show", [])), (both[:1], ("show", []))])  # a no is not asked again
+            finally: m.allowed = real; m._refused.clear()
+            asked.clear(); m.popup_message({"do": "k"}); self.assertEqual((asked, m._jobs.get_nowait()), ([], ("k", None)))
+            self.cfg.update(console_url="", printer_ip=""); self.assertEqual([go("k")[0], go("show", [])], [[], ([], ("show", []))])
+        finally: m.sys = old
+        self.w.k = {"k": {"rows": [self.row], "text": ""}}; self.w.do_denied(("k", "1.2.3.4")); self.assertIn("Nothing was sent", self.posts[-1]["k"]["text"])
+        self.w.do_denied(("show", "x")); self.assertEqual((self.posts[-1]["bad"], self.posts[-1]["msg"]), (True, ""))
+    def test_addresses_survive_an_install(self):
+        base = os.path.join(self.dir.name, "orca_plugins"); store = os.path.join(base, "plugin_data", "spoolease_sync"); os.makedirs(store)
+        old = m.HERE, m._storage; m.HERE, m._storage = os.path.join(base, "spoolease_sync.py"), store
+        try:
+            self.assertEqual(m.hosts_at_load(), []); self.w.remember_hosts(); self.assertEqual(m.hosts_at_load(), ["https://x", "https://1.2.3.4"])
+            self.cfg["k_preview"] = False; self.w.remember_hosts(); self.assertEqual(m.hosts_at_load(), ["https://x"])
+            for bad in ("{", "5", '["", 3]'):
+                with open(os.path.join(store, "hosts.json"), "w") as fh: fh.write(bad)
+                self.assertEqual(m.hosts_at_load(), [])
+        finally: m.HERE, m._storage = old
+    def test_ht_slot_number(self):
+        sent = []; p = types.SimpleNamespace(ask=lambda g, b, w: sent.append(b) or {"result": "success"}); m.Printer.select(p, "129", "0", -1, "X", "0.4")
+        self.assertEqual((sent[0]["ams_id"], sent[0]["slot_id"], sent[0]["tray_id"]), (129, 0, 516))
+    def test_long_packets(self):
+        for n in (0, 127, 128, 16383, 16384, 2097152):
+            raw = m.packet(0x30, b"x" * n); self.assertEqual(m.unpack(raw + b"yz"), (0x30, b"x" * n, b"yz")); self.assertIsNone(m.unpack(raw[:-1]))
+
+
 class LongNames(unittest.TestCase):
     def send(self, name, limit, status=400, text="too long"):
         cloud, sent = m.Cloud.__new__(m.Cloud), []
@@ -245,17 +422,25 @@ class Glue(unittest.TestCase):
         fake = types.ModuleType("orca")
         fake.script, fake.slicing, fake.pages = ns(ScriptPluginCapabilityBase=B), ns(SlicingPipelineCapabilityBase=B), ns(PagesPluginCapabilityBase=B)
         fake.base, fake.plugin = object, lambda c: c
-        fake.request_permissions = lambda **k: perms.update(k)
+        def request(network, threading):  # OrcaSlicer 2.5.5 only takes URLs with a host
+            if not all(u.startswith(("http://", "https://")) and m.urllib.parse.urlsplit(u).hostname for u in network): raise ValueError("requires an http:// or https:// URL")
+            perms.update(network=network, threading=threading)
+        fake.request_permissions = request
+        fake.LifecycleEvent = ns(GCodeExportFinished=1, SliceStarted=2)
         fake.register_capability, fake.ExecutionResult = reg.append, ns(success=lambda *a: "ok")
         sys.modules["orca"] = fake
         try:
             import importlib.util
             sp = importlib.util.spec_from_file_location("as_plugin", m.__file__); p = importlib.util.module_from_spec(sp); sp.loader.exec_module(p)
-            p.SpoolEasePlugin().register_capabilities()
+            cloud = "https://api.bambulab.com"
+            for found, asked in ((["bare"], [cloud]), (["https://x"], [cloud, "https://x"])):
+                reg.clear(); p.hosts_at_load = lambda: found; p.SpoolEasePlugin().register_capabilities(); self.assertEqual(perms["network"], asked)
             self.assertEqual([c().get_name() for c in reg], ["SpoolEase", "SpoolEase sync", "SpoolEase check"])
             self.assertEqual(p.SpoolEaseCheck().execute(ns(gcode_path="nope")), "ok")
             p.SpoolEasePage().on_message({"do": "apply", "picks": [["3", "update"]]}); p.SpoolEasePage().on_message({"do": "stop"})
             self.assertEqual((p._jobs.get_nowait(), p._jobs.empty()), (("apply", [["3", "update"]]), True))
+            for e in (2, 1): p.SpoolEaseSync().on_lifecycle_event(e, None)
+            self.assertEqual((p._jobs.get_nowait(), p._jobs.empty()), (("sliced", None), True))
             self.assertNotIn("__DEFAULTS__", p.SpoolEaseSync().get_config_ui())
         finally: del sys.modules["orca"]
 
